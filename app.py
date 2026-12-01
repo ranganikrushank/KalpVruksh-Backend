@@ -1284,133 +1284,339 @@ def create_app():
     @role_required(UserRole.SUPER_ADMIN)
     def admin_dashboard_analytics():
 
-        school_inventory = []
+        from sqlalchemy import func
 
-        schools = School.query.all()
+        try:
 
-        for school in schools:
+            # ==========================================================
+            # QUERY 1: FETCH ALL SCHOOLS
+            # ==========================================================
 
-            inventories = SchoolInventory.query.filter_by(school_id=school.id).all()
+            schools = db.session.query(
+                School.id,
+                School.name
+            ).all()
 
-            product_map = {}
-            total_inventory = 0
+            # ==========================================================
+            # QUERY 2: FETCH ALL SCHOOL INVENTORY WITH PRODUCT AND SIZE
+            # ==========================================================
 
-            for inv in inventories:
+            school_inventory_rows = (
+                db.session.query(
+                    SchoolInventory.school_id,
+                    SchoolInventory.quantity,
+                    Product.name.label("product_name"),
+                    ProductSize.size.label("size_name")
+                )
+                .outerjoin(
+                    Product,
+                    Product.id == SchoolInventory.product_id
+                )
+                .outerjoin(
+                    ProductSize,
+                    ProductSize.id == SchoolInventory.size_id
+                )
+                .all()
+            )
 
-                product_name = inv.product.name if inv.product else "Unknown Product"
+            # ==========================================================
+            # GROUP SCHOOL INVENTORY
+            # NO DATABASE QUERIES INSIDE LOOP
+            # ==========================================================
 
-                size_obj = getattr(inv, "size", None)
+            school_inventory_map = {}
 
-                if size_obj:
-                    size = size_obj.size
-                else:
-                    size = "Default"
+            for inv in school_inventory_rows:
 
-                if product_name not in product_map:
-                    product_map[product_name] = {
+                school_id = inv.school_id
+
+                product_name = (
+                    inv.product_name
+                    if inv.product_name is not None
+                    else "Unknown Product"
+                )
+
+                size_name = (
+                    inv.size_name
+                    if inv.size_name is not None
+                    else "Default"
+                )
+
+                quantity = inv.quantity or 0
+
+                if school_id not in school_inventory_map:
+
+                    school_inventory_map[school_id] = {
+                        "inventory": 0,
+                        "products": {}
+                    }
+
+                school_data = school_inventory_map[school_id]
+
+                school_data["inventory"] += quantity
+
+                if product_name not in school_data["products"]:
+
+                    school_data["products"][product_name] = {
                         "product": product_name,
                         "sizes": []
                     }
 
-                product_map[product_name]["sizes"].append({
-                    "size": size,
-                    "qty": inv.quantity or 0
+                school_data["products"][product_name]["sizes"].append({
+                    "size": size_name,
+                    "qty": quantity
                 })
 
-                total_inventory += inv.quantity or 0
+            # ==========================================================
+            # BUILD SCHOOL INVENTORY RESPONSE
+            # ==========================================================
 
-            school_inventory.append({
-                "school": school.name,
-                "inventory": total_inventory,
-                "products": list(product_map.values())
-            })
+            school_inventory = []
 
+            for school in schools:
 
-        # ================= SELLER INVENTORY =================
+                school_data = school_inventory_map.get(
+                    school.id,
+                    {
+                        "inventory": 0,
+                        "products": {}
+                    }
+                )
 
-        seller_inventory = []
+                school_inventory.append({
+                    "school": school.name,
+                    "inventory": school_data["inventory"],
+                    "products": list(
+                        school_data["products"].values()
+                    )
+                })
 
-        sellers = Seller.query.all()
+            # ==========================================================
+            # QUERY 3: FETCH ALL SELLERS
+            # ==========================================================
 
-        for seller in sellers:
+            sellers = db.session.query(
+                Seller.id,
+                Seller.name
+            ).all()
 
-            inventories = SellerInventory.query.filter_by(seller_id=seller.id).all()
+            # ==========================================================
+            # QUERY 4: FETCH ALL SELLER INVENTORY WITH PRODUCT AND SIZE
+            # ==========================================================
 
-            product_map = {}
-            total_stock = 0
+            seller_inventory_rows = (
+                db.session.query(
+                    SellerInventory.seller_id,
+                    SellerInventory.remaining_stock,
+                    Product.name.label("product_name"),
+                    ProductSize.size.label("size_name")
+                )
+                .outerjoin(
+                    Product,
+                    Product.id == SellerInventory.product_id
+                )
+                .outerjoin(
+                    ProductSize,
+                    ProductSize.id == SellerInventory.size_id
+                )
+                .all()
+            )
 
-            for inv in inventories:
+            # ==========================================================
+            # GROUP SELLER INVENTORY
+            # NO DATABASE QUERIES INSIDE LOOP
+            # ==========================================================
 
-                product_name = inv.product.name if inv.product else "Unknown Product"
+            seller_inventory_map = {}
 
-                size_obj = getattr(inv, "size", None)
+            for inv in seller_inventory_rows:
 
-                if size_obj:
-                    size = size_obj.size
-                else:
-                    size = "Default"
+                seller_id = inv.seller_id
 
-                if product_name not in product_map:
-                    product_map[product_name] = {
+                product_name = (
+                    inv.product_name
+                    if inv.product_name is not None
+                    else "Unknown Product"
+                )
+
+                size_name = (
+                    inv.size_name
+                    if inv.size_name is not None
+                    else "Default"
+                )
+
+                quantity = inv.remaining_stock or 0
+
+                if seller_id not in seller_inventory_map:
+
+                    seller_inventory_map[seller_id] = {
+                        "stock": 0,
+                        "products": {}
+                    }
+
+                seller_data = seller_inventory_map[seller_id]
+
+                seller_data["stock"] += quantity
+
+                if product_name not in seller_data["products"]:
+
+                    seller_data["products"][product_name] = {
                         "product": product_name,
                         "sizes": []
                     }
 
-                product_map[product_name]["sizes"].append({
-                    "size": size,
-                    "qty": inv.remaining_stock or 0
+                seller_data["products"][product_name]["sizes"].append({
+                    "size": size_name,
+                    "qty": quantity
                 })
 
-                total_stock += inv.remaining_stock or 0
+            # ==========================================================
+            # BUILD SELLER INVENTORY RESPONSE
+            # ==========================================================
 
-            seller_inventory.append({
-                "seller": seller.name,
-                "stock": total_stock,
-                "products": list(product_map.values())
-            })
+            seller_inventory = []
 
+            for seller in sellers:
 
-        # ================= REVENUE =================
+                seller_data = seller_inventory_map.get(
+                    seller.id,
+                    {
+                        "stock": 0,
+                        "products": {}
+                    }
+                )
 
-        revenue = db.session.query(
-            db.func.sum(Order.total_amount)
-        ).filter(Order.completed_at.isnot(None)).scalar() or 0
+                seller_inventory.append({
+                    "seller": seller.name,
+                    "stock": seller_data["stock"],
+                    "products": list(
+                        seller_data["products"].values()
+                    )
+                })
 
+            # ==========================================================
+            # QUERY 5: REVENUE AND ORDER COUNT IN ONE QUERY
+            # ==========================================================
 
-        # ================= ORDERS =================
+            order_stats = (
+                db.session.query(
+                    func.coalesce(
+                        func.sum(Order.total_amount),
+                        0
+                    ).label("total_revenue"),
 
-        orders = db.session.query(
-            db.func.count(Order.id)
-        ).filter(Order.completed_at.isnot(None)).scalar() or 0
+                    func.count(Order.id).label(
+                        "total_orders"
+                    )
+                )
+                .filter(
+                    Order.completed_at.isnot(None)
+                )
+                .one()
+            )
 
+            revenue = order_stats.total_revenue or 0
 
-        # ================= LOW STOCK =================
+            orders = order_stats.total_orders or 0
 
-        low_stock_rows = SchoolInventory.query.filter(
-            SchoolInventory.quantity <= SchoolInventory.low_stock_threshold
-        ).limit(10).all()
+            # ==========================================================
+            # QUERY 6: FETCH LOW STOCK WITH ALL RELATED INFORMATION
+            # ==========================================================
 
-        low_stock = []
+            low_stock_rows = (
+                db.session.query(
+                    Product.name.label("product_name"),
+                    ProductSize.size.label("size_name"),
+                    School.name.label("school_name"),
+                    SchoolInventory.quantity
+                )
+                .outerjoin(
+                    Product,
+                    Product.id == SchoolInventory.product_id
+                )
+                .outerjoin(
+                    ProductSize,
+                    ProductSize.id == SchoolInventory.size_id
+                )
+                .outerjoin(
+                    School,
+                    School.id == SchoolInventory.school_id
+                )
+                .filter(
+                    SchoolInventory.quantity <=
+                    SchoolInventory.low_stock_threshold
+                )
+                .order_by(SchoolInventory.id.asc())
+                .limit(10)
+                .all()
+            )
 
-        for i in low_stock_rows:
+            # ==========================================================
+            # BUILD LOW STOCK RESPONSE
+            # ==========================================================
 
-            low_stock.append({
-                "product": i.product.name if i.product else "Unknown",
-                "size": i.size.name if getattr(i, "size", None) else "Default",
-                "school": i.school.name if i.school else "Unknown",
-                "quantity": i.quantity or 0
-            })
+            low_stock = []
 
+            for row in low_stock_rows:
 
-        return jsonify({
+                low_stock.append({
 
-            "school_inventory": school_inventory,
-            "seller_inventory": seller_inventory,
-            "total_revenue": revenue,
-            "total_orders": orders,
-            "low_stock": low_stock
+                    "product": (
+                        row.product_name
+                        if row.product_name is not None
+                        else "Unknown"
+                    ),
 
-        })
+                    "size": (
+                        row.size_name
+                        if row.size_name is not None
+                        else "Default"
+                    ),
+
+                    "school": (
+                        row.school_name
+                        if row.school_name is not None
+                        else "Unknown"
+                    ),
+
+                    "quantity": row.quantity or 0
+
+                })
+
+            # ==========================================================
+            # FINAL RESPONSE
+            # EXISTING FRONTEND STRUCTURE PRESERVED
+            # ==========================================================
+
+            return jsonify({
+
+                "school_inventory": school_inventory,
+
+                "seller_inventory": seller_inventory,
+
+                "total_revenue": revenue,
+
+                "total_orders": orders,
+
+                "low_stock": low_stock
+
+            }), 200
+
+        # ==============================================================
+        # ERROR HANDLING
+        # ==============================================================
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "Admin dashboard analytics API failed"
+            )
+
+            return jsonify({
+                "error": "Failed to load dashboard analytics"
+            }), 500
         
     from sqlalchemy import func
 
@@ -5919,37 +6125,218 @@ def create_app():
     @jwt_required()
     @role_required(UserRole.SUPER_ADMIN)
     def analytics_overview():
-        total_schools = School.query.count()
-        total_sellers = Seller.query.count()
-        total_products = Product.query.count()
 
-        # Student sales
-        student_sales = db.session.query(db.func.sum(Order.total_amount)).filter(
-            Order.status == 'completed'
-        ).scalar() or 0
-        student_orders = Order.query.filter_by(status='completed').count()
+        from sqlalchemy import func, case, select
 
-        # Staff sales
-        staff_sales = db.session.query(db.func.sum(StaffOrder.total_amount)).filter(
-            StaffOrder.status == 'completed'
-        ).scalar() or 0
-        staff_orders = StaffOrder.query.filter_by(status='completed').count()
+        try:
 
-        total_revenue = student_sales + staff_sales
+            # ==========================================================
+            # SCHOOL COUNT
+            # ==========================================================
 
-        pending_shipments = Shipment.query.filter_by(status=ShipmentStatus.ON_THE_WAY).count()
-        delivered_shipments = Shipment.query.filter_by(status=ShipmentStatus.DELIVERED).count()
+            school_count = (
+                select(func.count(School.id))
+                .scalar_subquery()
+            )
 
-        return jsonify({
-            "total_schools": total_schools,
-            "total_sellers": total_sellers,
-            "total_products": total_products,
-            "total_student_sales": student_orders,
-            "total_staff_sales": staff_orders,
-            "total_revenue": round(total_revenue, 2),
-            "pending_shipments": pending_shipments,
-            "delivered_shipments": delivered_shipments
-        })
+            # ==========================================================
+            # SELLER COUNT
+            # ==========================================================
+
+            seller_count = (
+                select(func.count(Seller.id))
+                .scalar_subquery()
+            )
+
+            # ==========================================================
+            # PRODUCT COUNT
+            # ==========================================================
+
+            product_count = (
+                select(func.count(Product.id))
+                .scalar_subquery()
+            )
+
+            # ==========================================================
+            # STUDENT SALES AND ORDER COUNT
+            # ==========================================================
+
+            student_stats = (
+                select(
+                    func.count(Order.id).label(
+                        "student_orders"
+                    ),
+                    func.coalesce(
+                        func.sum(Order.total_amount),
+                        0
+                    ).label("student_revenue")
+                )
+                .where(
+                    Order.status == "completed"
+                )
+                .subquery()
+            )
+
+            # ==========================================================
+            # STAFF SALES AND ORDER COUNT
+            # ==========================================================
+
+            staff_stats = (
+                select(
+                    func.count(StaffOrder.id).label(
+                        "staff_orders"
+                    ),
+                    func.coalesce(
+                        func.sum(StaffOrder.total_amount),
+                        0
+                    ).label("staff_revenue")
+                )
+                .where(
+                    StaffOrder.status == "completed"
+                )
+                .subquery()
+            )
+
+            # ==========================================================
+            # SHIPMENT STATISTICS
+            # ==========================================================
+
+            shipment_stats = (
+                select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    Shipment.status ==
+                                    ShipmentStatus.ON_THE_WAY,
+                                    1
+                                ),
+                                else_=0
+                            )
+                        ),
+                        0
+                    ).label("pending_shipments"),
+
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    Shipment.status ==
+                                    ShipmentStatus.DELIVERED,
+                                    1
+                                ),
+                                else_=0
+                            )
+                        ),
+                        0
+                    ).label("delivered_shipments")
+                )
+                .subquery()
+            )
+
+            # ==========================================================
+            # EXECUTE ALL DASHBOARD STATISTICS IN ONE SQL QUERY
+            # ==========================================================
+
+            from sqlalchemy import true
+
+            statement = (
+                select(
+                    school_count.label("total_schools"),
+
+                    seller_count.label("total_sellers"),
+
+                    product_count.label("total_products"),
+
+                    student_stats.c.student_orders,
+
+                    student_stats.c.student_revenue,
+
+                    staff_stats.c.staff_orders,
+
+                    staff_stats.c.staff_revenue,
+
+                    shipment_stats.c.pending_shipments,
+
+                    shipment_stats.c.delivered_shipments
+                )
+                .select_from(
+                    student_stats
+                    .join(staff_stats, true())
+                    .join(shipment_stats, true())
+                )
+            )
+
+            stats = db.session.execute(
+                statement
+            ).one()
+
+            # ==========================================================
+            # CALCULATE TOTAL REVENUE
+            # ==========================================================
+
+            total_revenue = (
+                (stats.student_revenue or 0)
+                +
+                (stats.staff_revenue or 0)
+            )
+
+            # ==========================================================
+            # FINAL RESPONSE
+            # SAME STRUCTURE AS EXISTING FRONTEND
+            # ==========================================================
+
+            return jsonify({
+
+                "total_schools": int(
+                    stats.total_schools or 0
+                ),
+
+                "total_sellers": int(
+                    stats.total_sellers or 0
+                ),
+
+                "total_products": int(
+                    stats.total_products or 0
+                ),
+
+                "total_student_sales": int(
+                    stats.student_orders or 0
+                ),
+
+                "total_staff_sales": int(
+                    stats.staff_orders or 0
+                ),
+
+                "total_revenue": round(
+                    total_revenue, 2
+                ),
+
+                "pending_shipments": int(
+                    stats.pending_shipments or 0
+                ),
+
+                "delivered_shipments": int(
+                    stats.delivered_shipments or 0
+                )
+
+            }), 200
+
+        # ==============================================================
+        # ERROR HANDLING
+        # ==============================================================
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "Dashboard overview API failed"
+            )
+
+            return jsonify({
+                "error": "Failed to load dashboard overview"
+            }), 500
 
     @app.route('/api/admin/analytics/school/<int:school_id>', methods=['GET'])
     @jwt_required()
