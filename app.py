@@ -7404,37 +7404,63 @@ def create_app():
     @role_required(UserRole.SUPER_ADMIN)
     def api_sellers():
 
-        # ==========================================================
-        # CREATE SELLER (POST)
-        # ==========================================================
-        if request.method == 'POST':
+        try:
 
-            data = request.get_json()
+            # ==========================================================
+            # CREATE SELLER (POST)
+            # ==========================================================
 
-            required = [
-                'name',
-                'contact_email',
-                'username',
-                'password'
-            ]
+            if request.method == 'POST':
 
-            if not data or not all(k in data for k in required):
-                return error_response("Missing required fields")
+                data = request.get_json()
 
-            username = data['username']
-            email = data['contact_email']
+                required = [
+                    'name',
+                    'contact_email',
+                    'username',
+                    'password'
+                ]
 
-            # 🔐 Username uniqueness
-            if User.query.filter_by(username=username).first():
-                return error_response("Username already exists")
+                if not data or not all(k in data for k in required):
+                    return error_response("Missing required fields")
 
-            # 🔐 Email uniqueness
-            if User.query.filter_by(email=email).first():
-                return error_response("Email already exists")
+                username = data['username']
+                email = data['contact_email']
 
-            try:
+                # ======================================================
+                # OPTIMIZED USERNAME AND EMAIL VALIDATION
+                # ======================================================
 
-                # 1️⃣ Create Seller
+                existing_users = (
+                    db.session.query(
+                        User.username,
+                        User.email
+                    )
+                    .filter(
+                        db.or_(
+                            User.username == username,
+                            User.email == email
+                        )
+                    )
+                    .all()
+                )
+
+                if any(
+                    user.username == username
+                    for user in existing_users
+                ):
+                    return error_response("Username already exists")
+
+                if any(
+                    user.email == email
+                    for user in existing_users
+                ):
+                    return error_response("Email already exists")
+
+                # ======================================================
+                # CREATE SELLER
+                # ======================================================
+
                 seller = Seller(
                     name=data['name'],
                     company_name=data.get('company_name'),
@@ -7445,68 +7471,168 @@ def create_app():
                 )
 
                 db.session.add(seller)
-                db.session.flush()  # get seller.id
+                db.session.flush()
 
-                # 2️⃣ Create Seller Login User
+                seller_id = seller.id
+
+                # ======================================================
+                # CREATE SELLER LOGIN USER
+                # ======================================================
+
                 seller_user = User(
-                    full_name=data.get('contact_person') or "Seller Admin",
-                    phone_number=data.get('contact_phone') or "0000000000",
+                    full_name=(
+                        data.get('contact_person')
+                        or "Seller Admin"
+                    ),
+                    phone_number=(
+                        data.get('contact_phone')
+                        or "0000000000"
+                    ),
                     username=username,
                     email=email,
                     role=UserRole.SELLER,
-                    seller_id=seller.id
+                    seller_id=seller_id
                 )
 
-                seller_user.set_password(data['password'])
+                seller_user.set_password(
+                    data['password']
+                )
 
                 db.session.add(seller_user)
+
+                # ======================================================
+                # COMMIT TRANSACTION
+                # ======================================================
+
                 db.session.commit()
 
                 return success_response(
                     message="Seller created successfully",
                     data={
-                        "id": seller.id,
-                        "username": seller_user.username
+                        "id": seller_id,
+                        "username": username
                     },
                     status=201
                 )
 
-            except Exception as e:
-                db.session.rollback()
-                print("Seller creation error:", str(e))
-                return error_response("Failed to create seller", 500)
+            # ==========================================================
+            # GET SELLERS - PERFORMANCE OPTIMIZED
+            # ==========================================================
 
-        # ==========================================================
-        # GET SELLERS
-        # ==========================================================
+            # ==========================================================
+            # QUERY 1: FETCH ALL SELLERS
+            # SELECT ONLY REQUIRED COLUMNS
+            # ==========================================================
 
-        sellers = Seller.query.all()
+            sellers = (
+                db.session.query(
+                    Seller.id,
+                    Seller.name,
+                    Seller.company_name,
+                    Seller.contact_person,
+                    Seller.contact_phone,
+                    Seller.contact_email,
+                    Seller.address
+                )
+                .all()
+            )
 
-        result = []
+            # Return immediately if no sellers exist
+            if not sellers:
 
-        for s in sellers:
+                return success_response(data=[])
 
-            user = User.query.filter_by(
-                seller_id=s.id,
-                role=UserRole.SELLER
-            ).first()
+            seller_ids = [
+                seller.id
+                for seller in sellers
+            ]
 
-            result.append({
-                "id": s.id,
-                "name": s.name,
-                "company_name": s.company_name,
-                "contact_person": s.contact_person,
-                "contact_phone": s.contact_phone,
-                "contact_email": s.contact_email,
-                "address": s.address,
-                "user": {
-                    "id": user.id if user else None,
-                    "username": user.username if user else None,
-                    "email": user.email if user else None
-                } if user else None
-            })
+            # ==========================================================
+            # QUERY 2: FETCH ALL ASSOCIATED SELLER USERS
+            # ==========================================================
 
-        return success_response(data=result)
+            seller_users = (
+                db.session.query(
+                    User.id,
+                    User.seller_id,
+                    User.username,
+                    User.email
+                )
+                .filter(
+                    User.seller_id.in_(seller_ids),
+                    User.role == UserRole.SELLER
+                )
+                .order_by(User.id.asc())
+                .all()
+            )
+
+            # ==========================================================
+            # BUILD SELLER USER LOOKUP MAP
+            # ==========================================================
+
+            seller_user_map = {}
+
+            for user in seller_users:
+
+                if user.seller_id not in seller_user_map:
+
+                    seller_user_map[user.seller_id] = {
+                        "id": user.id,
+                        "username": user.username,
+                        "email": user.email
+                    }
+
+            # ==========================================================
+            # BUILD FINAL RESPONSE
+            # NO DATABASE QUERIES INSIDE LOOP
+            # ==========================================================
+
+            result = []
+
+            for s in sellers:
+
+                result.append({
+                    "id": s.id,
+                    "name": s.name,
+                    "company_name": s.company_name,
+                    "contact_person": s.contact_person,
+                    "contact_phone": s.contact_phone,
+                    "contact_email": s.contact_email,
+                    "address": s.address,
+                    "user": seller_user_map.get(s.id)
+                })
+
+            # ==========================================================
+            # FINAL RESPONSE
+            # ==========================================================
+
+            return success_response(
+                data=result
+            )
+
+        # ==============================================================
+        # ERROR HANDLING
+        # ==============================================================
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "Sellers API failed"
+            )
+
+            if request.method == 'POST':
+
+                return error_response(
+                    "Failed to create seller",
+                    500
+                )
+
+            return error_response(
+                "Failed to load sellers",
+                500
+            )
     
     @app.route("/api/admin/sellers/<int:seller_id>", methods=["DELETE"])
     @jwt_required()
