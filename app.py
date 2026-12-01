@@ -8108,7 +8108,50 @@ def create_app():
                 school_ids = existing_school_ids
 
             # =====================================================
-            # VALIDATE SCHOOL IDS
+            # PROCESS SCHOOL IDS — OPTIMIZED
+            # =====================================================
+
+            raw_school_ids = [
+                str(sid).strip()
+                for sid in raw_school_ids
+                if sid is not None and str(sid).strip()
+            ]
+
+            all_schools_selected = any(
+                sid.upper() == "ALL"
+                for sid in raw_school_ids
+            )
+
+            # Retrieve all school IDs in a single database query
+
+            all_database_school_ids = {
+                row[0]
+                for row in db.session.query(School.id).all()
+            }
+
+            if all_schools_selected:
+
+                # Allocate all registered schools
+
+                school_ids = sorted(all_database_school_ids)
+
+            elif raw_school_ids:
+
+                # Allocate individually selected schools
+
+                school_ids = list(dict.fromkeys(
+                    int(sid)
+                    for sid in raw_school_ids
+                ))
+
+            else:
+
+                # Preserve existing school allocations
+
+                school_ids = existing_school_ids
+
+            # =====================================================
+            # VALIDATE SCHOOL IDS — OPTIMIZED
             # =====================================================
 
             if not school_ids:
@@ -8117,15 +8160,11 @@ def create_app():
                     "error": "No schools available for allocation"
                 }), 400
 
-            valid_school_ids = {
-                school.id
-                for school in School.query.filter(
-                    School.id.in_(school_ids)
-                ).all()
-            }
+            # Validate using previously retrieved school IDs
+            # No additional database query required
 
             invalid_school_ids = (
-                set(school_ids) - valid_school_ids
+                set(school_ids) - all_database_school_ids
             )
 
             if invalid_school_ids:
@@ -8265,9 +8304,7 @@ def create_app():
             # GET ALL PRODUCT SIZES
             # =====================================================
 
-            sizes = ProductSize.query.filter_by(
-                product_id=product_id
-            ).all()
+            sizes = list(existing_sizes.values())
 
             # Create Standard size if no sizes exist
 
@@ -8287,10 +8324,8 @@ def create_app():
                 sizes = [standard_size]
 
             # =====================================================
-            # UPDATE SELLER + SCHOOL MAPPING
+            # UPDATE SELLER + SCHOOL MAPPING — OPTIMIZED
             # =====================================================
-
-            # Calculate required seller-school combinations
 
             required_mappings = {
                 (seller_id, school_id)
@@ -8302,8 +8337,6 @@ def create_app():
                 (mapping.seller_id, mapping.school_id)
                 for mapping in existing_mappings
             }
-
-            # Remove mappings that are no longer selected
 
             removed_mapping_count = 0
 
@@ -8320,71 +8353,79 @@ def create_app():
 
                     removed_mapping_count += 1
 
-            db.session.flush()
+            if removed_mapping_count:
 
-            # Create only missing mappings
+                db.session.flush()
 
             new_mappings = required_mappings - current_mappings
 
-            for seller_id, school_id in sorted(new_mappings):
+            if new_mappings:
 
-                db.session.add(
-                    SellerSchoolProduct(
-                        product_id=product_id,
-                        seller_id=seller_id,
-                        school_id=school_id
-                    )
+                mapping_records = [
+                    {
+                        "product_id": product_id,
+                        "seller_id": seller_id,
+                        "school_id": school_id
+                    }
+                    for seller_id, school_id in sorted(new_mappings)
+                ]
+
+                db.session.bulk_insert_mappings(
+                    SellerSchoolProduct,
+                    mapping_records
                 )
-
-            db.session.flush()
 
             print("NEW MAPPINGS CREATED:", len(new_mappings))
             print("OLD MAPPINGS REMOVED:", removed_mapping_count)
             print("TOTAL MAPPINGS:", len(required_mappings))
 
             # =====================================================
-            # CREATE MISSING SCHOOL INVENTORY
+            # CREATE MISSING SCHOOL INVENTORY — OPTIMIZED
             # =====================================================
 
-            school_inventory_count = 0
+            existing_school_inventory = SchoolInventory.query.filter(
+                SchoolInventory.product_id == product_id,
+                SchoolInventory.school_id.in_(school_ids)
+            ).all()
+
+            school_inventory_map = {
+                (inv.school_id, inv.size_id, inv.category): inv
+                for inv in existing_school_inventory
+            }
+
+            new_school_inventory = []
 
             for school_id in school_ids:
-
                 for size in sizes:
-
                     for cat in categories:
 
-                        existing = SchoolInventory.query.filter_by(
-                            school_id=school_id,
-                            product_id=product_id,
-                            size_id=size.id,
-                            category=cat
-                        ).first()
+                        key = (school_id, size.id, cat)
 
-                        if not existing:
+                        existing = school_inventory_map.get(key)
 
-                            db.session.add(
-                                SchoolInventory(
-                                    school_id=school_id,
-                                    product_id=product_id,
-                                    size_id=size.id,
-                                    category=cat,
-                                    quantity=0,
-                                    low_stock_threshold=10
-                                )
-                            )
+                        if existing is None:
 
-                            school_inventory_count += 1
+                            new_school_inventory.append({
+                                "school_id": school_id,
+                                "product_id": product_id,
+                                "size_id": size.id,
+                                "category": cat,
+                                "quantity": 0,
+                                "low_stock_threshold": 10
+                            })
 
-                        else:
+                        elif existing.quantity is None:
 
-                            # Preserve existing stock
+                            existing.quantity = 0
 
-                            if existing.quantity is None:
+            school_inventory_count = len(new_school_inventory)
 
-                                existing.quantity = 0
+            if new_school_inventory:
 
-            db.session.flush()
+                db.session.bulk_insert_mappings(
+                    SchoolInventory,
+                    new_school_inventory
+                )
 
             print(
                 "NEW SCHOOL INVENTORY CREATED:",
@@ -8392,37 +8433,45 @@ def create_app():
             )
 
             # =====================================================
-            # CREATE MISSING SELLER INVENTORY
+            # CREATE MISSING SELLER INVENTORY — OPTIMIZED
             # =====================================================
 
-            seller_inventory_count = 0
+            existing_seller_inventory = SellerInventory.query.filter(
+                SellerInventory.product_id == product_id,
+                SellerInventory.seller_id.in_(seller_ids)
+            ).all()
+
+            seller_inventory_keys = {
+                (inv.seller_id, inv.size_id)
+                for inv in existing_seller_inventory
+            }
+
+            new_seller_inventory = []
 
             for seller_id in seller_ids:
-
                 for size in sizes:
 
-                    existing = SellerInventory.query.filter_by(
-                        seller_id=seller_id,
-                        product_id=product_id,
-                        size_id=size.id
-                    ).first()
+                    key = (seller_id, size.id)
 
-                    if not existing:
+                    if key not in seller_inventory_keys:
 
-                        db.session.add(
-                            SellerInventory(
-                                seller_id=seller_id,
-                                product_id=product_id,
-                                size_id=size.id,
-                                total_allocated=0,
-                                sent_stock=0,
-                                remaining_stock=0
-                            )
-                        )
+                        new_seller_inventory.append({
+                            "seller_id": seller_id,
+                            "product_id": product_id,
+                            "size_id": size.id,
+                            "total_allocated": 0,
+                            "sent_stock": 0,
+                            "remaining_stock": 0
+                        })
 
-                        seller_inventory_count += 1
+            seller_inventory_count = len(new_seller_inventory)
 
-            db.session.flush()
+            if new_seller_inventory:
+
+                db.session.bulk_insert_mappings(
+                    SellerInventory,
+                    new_seller_inventory
+                )
 
             print(
                 "NEW SELLER INVENTORY CREATED:",
@@ -8543,13 +8592,8 @@ def create_app():
                     )
 
             # =====================================================
-            # CHECK ALL SCHOOL ALLOCATION STATUS
+            # CHECK ALL SCHOOL ALLOCATION STATUS — OPTIMIZED
             # =====================================================
-
-            all_database_school_ids = {
-                school.id
-                for school in School.query.all()
-            }
 
             all_schools_allocated = (
                 bool(all_database_school_ids)
