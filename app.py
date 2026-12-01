@@ -5,7 +5,8 @@ import os
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
-
+import time
+from flask import g
 import cloudinary
 import cloudinary.uploader
 import razorpay
@@ -155,16 +156,41 @@ def create_app():
 
     app.config.from_object(Config)
     
+    # ================= PERFORMANCE MONITORING =================
+
+    @app.before_request
+    def start_request_timer():
+        g.start_time = time.perf_counter()
+
+    @app.after_request
+    def log_request_time(response):
+
+        start_time = getattr(g, "start_time", None)
+
+        if start_time is not None:
+
+            duration = (
+                time.perf_counter() - start_time
+            ) * 1000
+
+            if request.path.startswith("/api/"):
+
+                app.logger.info(
+                    "API PERFORMANCE | %s | %s | %s | %.2f ms",
+                    request.method,
+                    request.path,
+                    response.status_code,
+                    duration
+                )
+
+        return response
+    
     cloudinary.config(
         cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
         api_key=os.getenv("CLOUDINARY_API_KEY"),
         api_secret=os.getenv("CLOUDINARY_API_SECRET")
     )
 
-    print("CLOUDINARY CONFIG:")
-    print("CLOUD NAME:", os.getenv("CLOUDINARY_CLOUD_NAME"))
-    print("API KEY:", os.getenv("CLOUDINARY_API_KEY"))
-    print("API SECRET:", os.getenv("CLOUDINARY_API_SECRET"))
     # ✅ ENABLE CORS FOR FRONTEND
     CORS(
         app,
@@ -2877,129 +2903,318 @@ def create_app():
                 "details": str(e)
             }), 500
     
-    from flask import jsonify, request
-    from sqlalchemy.orm import joinedload
-
     @app.route("/api/school/inventory-products", methods=["GET"])
     @jwt_required()
     @role_required(UserRole.SCHOOL)
     def school_inventory_products():
 
-        user = get_current_user()
-        print("LOGGED SCHOOL ID:", user.school_id)
+        try:
 
-        products = (
-            Product.query
-            .join(
-                SellerSchoolProduct,
-                (SellerSchoolProduct.product_id == Product.id) &
-                (SellerSchoolProduct.school_id == user.school_id)
+            user = get_current_user()
+
+            school_id = user.school_id
+
+            # =====================================================
+            # FETCH ALLOCATED PRODUCT IDS USING SUBQUERY
+            # =====================================================
+
+            allocated_product_ids = (
+                db.session.query(
+                    SellerSchoolProduct.product_id
+                )
+                .filter(
+                    SellerSchoolProduct.school_id == school_id
+                )
             )
-            .options(
-                joinedload(Product.images),
-                joinedload(Product.sizes)
+
+            # =====================================================
+            # FETCH ONLY REQUIRED PRODUCT COLUMNS
+            # =====================================================
+
+            products = (
+                db.session.query(
+                    Product.id,
+                    Product.name,
+                    Product.description,
+                    Product.real_price,
+                    Product.unit_price
+                )
+                .filter(
+                    Product.id.in_(allocated_product_ids)
+                )
+                .all()
             )
-            .distinct()
-            .all()
-        )
 
-        result = []
+            # Return immediately if no products exist
 
-        for product in products:
+            if not products:
 
-            sizes = product.sizes or []
+                return jsonify([]), 200
 
-            # ===============================
-            # ✅ IMAGE HANDLING (UNCHANGED)
-            # ===============================
-            images = []
+            product_ids = [
+                product.id
+                for product in products
+            ]
 
-            if product.images:
+            # =====================================================
+            # FETCH ALL PRODUCT IMAGES — SINGLE QUERY
+            # =====================================================
+
+            all_images = (
+                db.session.query(
+                    ProductImage.id,
+                    ProductImage.product_id,
+                    ProductImage.image_url,
+                    ProductImage.display_order
+                )
+                .filter(
+                    ProductImage.product_id.in_(product_ids)
+                )
+                .all()
+            )
+
+            # =====================================================
+            # GROUP IMAGES BY PRODUCT
+            # =====================================================
+
+            raw_images_map = {}
+
+            for image in all_images:
+
+                raw_images_map.setdefault(
+                    image.product_id, []
+                ).append(image)
+
+            # =====================================================
+            # SORT IMAGES AND REMOVE DUPLICATE URLS
+            # =====================================================
+
+            images_map = {}
+
+            for product_id, product_images in raw_images_map.items():
+
                 sorted_images = sorted(
-                    product.images,
-                    key=lambda x: x.display_order or 0
-                )
-
-                for img in sorted_images:
-                    if img.image_url and img.image_url.startswith("http"):
-                        images.append({
-                            "id": img.id,
-                            "url": img.image_url
-                        })
-
-            # remove duplicates based on URL
-            unique = {}
-            for img in images:
-                unique[img["url"]] = img
-
-            images = list(unique.values())
-
-            for size in sizes:
-
-                inventories = (
-                    SchoolInventory.query
-                    .filter(
-                        SchoolInventory.school_id == user.school_id,
-                        SchoolInventory.product_id == product.id,
-                        SchoolInventory.size_id == size.id
+                    product_images,
+                    key=lambda image: (
+                        image.display_order or 0,
+                        image.id
                     )
-                    .all()
                 )
 
-                # ===============================
-                # ✅ NEW: GROUP BY CATEGORY
-                # ===============================
-                category_map = {}
+                unique_images = {}
 
-                for inv in inventories:
-                    category_key = inv.category.value if inv.category else "unknown"
+                for image in sorted_images:
 
-                    if category_key not in category_map:
-                        category_map[category_key] = {
-                            "quantity": 0,
-                            "inventory_id": inv.id  # keep one reference
+                    if (
+                        image.image_url
+                        and image.image_url.startswith("http")
+                    ):
+
+                        unique_images[image.image_url] = {
+                            "id": image.id,
+                            "url": image.image_url
                         }
 
-                    category_map[category_key]["quantity"] += (inv.quantity or 0)
-
-                # ===============================
-                # PRICE LOGIC (UNCHANGED)
-                # ===============================
-                real_price = size.real_price if size.real_price else product.real_price
-                discounted_price = (
-                    size.discounted_price if size.discounted_price else product.unit_price
+                images_map[product_id] = list(
+                    unique_images.values()
                 )
 
-                # ===============================
-                # ✅ BUILD RESPONSE (CLEAN)
-                # ===============================
-                for category_value, data in category_map.items():
+            # =====================================================
+            # FETCH ALL PRODUCT SIZES — SINGLE QUERY
+            # =====================================================
 
-                    result.append({
-                        "inventory_id": data["inventory_id"],
+            all_sizes = (
+                db.session.query(
+                    ProductSize.id,
+                    ProductSize.product_id,
+                    ProductSize.size,
+                    ProductSize.real_price,
+                    ProductSize.discounted_price
+                )
+                .filter(
+                    ProductSize.product_id.in_(product_ids)
+                )
+                .all()
+            )
 
-                        "product_id": product.id,
-                        "size_id": size.id,
+            # =====================================================
+            # GROUP SIZES BY PRODUCT
+            # =====================================================
 
-                        "product_name": product.name,
-                        "description": product.description,
+            sizes_map = {}
 
-                        "category": [category_value] if category_value else [],
+            for size in all_sizes:
 
-                        "real_price": real_price,
-                        "discounted_price": discounted_price,
+                sizes_map.setdefault(
+                    size.product_id, []
+                ).append(size)
 
-                        "size": size.size,
+            # =====================================================
+            # FETCH SCHOOL INVENTORY — SINGLE QUERY
+            # =====================================================
 
-                        # ✅ FINAL FIX: CLEAN QUANTITY
-                        "quantity": data["quantity"],
+            inventory_rows = (
+                db.session.query(
+                    SchoolInventory.id,
+                    SchoolInventory.product_id,
+                    SchoolInventory.size_id,
+                    SchoolInventory.category,
+                    SchoolInventory.quantity
+                )
+                .filter(
+                    SchoolInventory.school_id == school_id,
+                    SchoolInventory.product_id.in_(product_ids)
+                )
+                .order_by(
+                    SchoolInventory.id.asc()
+                )
+                .all()
+            )
 
-                        "images": images
-                    })
+            # =====================================================
+            # GROUP INVENTORY BY PRODUCT, SIZE AND CATEGORY
+            # =====================================================
 
-        print("PRODUCTS RETURNED:", len(result))
+            inventory_map = {}
 
-        return jsonify(result), 200
+            for inv in inventory_rows:
+
+                key = (
+                    inv.product_id,
+                    inv.size_id
+                )
+
+                category_key = (
+                    getattr(
+                        inv.category,
+                        "value",
+                        inv.category
+                    )
+                    if inv.category
+                    else "unknown"
+                )
+
+                category_map = inventory_map.setdefault(
+                    key, {}
+                )
+
+                if category_key not in category_map:
+
+                    category_map[category_key] = {
+                        "quantity": 0,
+                        "inventory_id": inv.id
+                    }
+
+                category_map[category_key]["quantity"] += (
+                    inv.quantity or 0
+                )
+
+            # =====================================================
+            # BUILD FINAL RESPONSE
+            # NO DATABASE QUERIES INSIDE LOOPS
+            # =====================================================
+
+            result = []
+
+            for product in products:
+
+                sizes = sizes_map.get(
+                    product.id, []
+                )
+
+                images = images_map.get(
+                    product.id, []
+                )
+
+                for size in sizes:
+
+                    # =============================================
+                    # GET CATEGORY-WISE INVENTORY FROM MEMORY
+                    # =============================================
+
+                    category_map = inventory_map.get(
+                        (
+                            product.id,
+                            size.id
+                        ),
+                        {}
+                    )
+
+                    # Skip sizes without school inventory
+
+                    if not category_map:
+
+                        continue
+
+                    # =============================================
+                    # PRICE LOGIC — PRESERVED
+                    # =============================================
+
+                    real_price = (
+                        size.real_price
+                        if size.real_price
+                        else product.real_price
+                    )
+
+                    discounted_price = (
+                        size.discounted_price
+                        if size.discounted_price
+                        else product.unit_price
+                    )
+
+                    # =============================================
+                    # BUILD CATEGORY-WISE RESPONSE
+                    # =============================================
+
+                    for category_value, data in category_map.items():
+
+                        result.append({
+
+                            "inventory_id": data["inventory_id"],
+
+                            "product_id": product.id,
+
+                            "size_id": size.id,
+
+                            "product_name": product.name,
+
+                            "description": product.description,
+
+                            "category": (
+                                [category_value]
+                                if category_value
+                                else []
+                            ),
+
+                            "real_price": real_price,
+
+                            "discounted_price": discounted_price,
+
+                            "size": size.size,
+
+                            "quantity": data["quantity"],
+
+                            "images": images
+
+                        })
+
+            # =====================================================
+            # FINAL RESPONSE
+            # =====================================================
+
+            return jsonify(result), 200
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "SCHOOL INVENTORY PRODUCTS ERROR"
+            )
+
+            return jsonify({
+                "error": "Failed to load school inventory"
+            }), 500
     
     @app.route('/api/school/place-order', methods=['POST'])
     @jwt_required()
@@ -7147,10 +7362,10 @@ def create_app():
     def manage_products():
 
         # =========================================================
-        # CREATE PRODUCT
+        # POST — CREATE PRODUCT
         # =========================================================
 
-        if request.method == 'POST':
+        if request.method == "POST":
 
             try:
 
@@ -7166,12 +7381,12 @@ def create_app():
                     data = request.form
                     files = request.files.getlist("product_images")
 
-                    seller_ids = request.form.getlist("seller_ids[]")
-                    school_ids = request.form.getlist("school_ids[]")
+                    seller_ids = data.getlist("seller_ids[]")
+                    school_ids = data.getlist("school_ids[]")
 
-                    size_names = request.form.getlist("sizes[]")
-                    size_real_prices = request.form.getlist("size_real_prices[]")
-                    size_discount_prices = request.form.getlist(
+                    size_names = data.getlist("sizes[]")
+                    size_real_prices = data.getlist("size_real_prices[]")
+                    size_discount_prices = data.getlist(
                         "size_discount_prices[]"
                     )
 
@@ -7189,15 +7404,9 @@ def create_app():
                         "size_discount_prices", []
                     )
 
-                print("CONTENT TYPE:", request.content_type)
-                print("RAW SELLER IDS:", seller_ids)
-                print("RAW SCHOOL IDS:", school_ids)
-
                 # ================= VALIDATION =================
 
-                required_fields = ["name", "sku", "category"]
-
-                for field in required_fields:
+                for field in ["name", "sku", "category"]:
 
                     if not data.get(field):
 
@@ -7211,34 +7420,24 @@ def create_app():
                         "error": "At least one seller required"
                     }), 400
 
-                if Product.query.filter_by(
-                    sku=data["sku"]
-                ).first():
-
-                    return jsonify({
-                        "error": "SKU already exists"
-                    }), 400
-
                 # ================= CATEGORY =================
 
-                category = str(data.get("category")).strip().lower()
+                category = str(
+                    data.get("category")
+                ).strip().lower()
 
-                if category == "both":
-
-                    categories = [
+                category_map = {
+                    "student": [CategoryType.STUDENT],
+                    "staff": [CategoryType.STAFF],
+                    "both": [
                         CategoryType.STUDENT,
                         CategoryType.STAFF
                     ]
+                }
 
-                elif category == "student":
+                categories = category_map.get(category)
 
-                    categories = [CategoryType.STUDENT]
-
-                elif category == "staff":
-
-                    categories = [CategoryType.STAFF]
-
-                else:
+                if not categories:
 
                     return jsonify({
                         "error": "Invalid category"
@@ -7246,7 +7445,9 @@ def create_app():
 
                 # ================= PRICE =================
 
-                real_price = float(data.get("real_price") or 0)
+                real_price = float(
+                    data.get("real_price") or 0
+                )
 
                 discounted_price = float(
                     data.get("unit_price") or 0
@@ -7257,6 +7458,7 @@ def create_app():
                 # =================================================
 
                 if not isinstance(seller_ids, (list, tuple)):
+
                     seller_ids = [seller_ids]
 
                 try:
@@ -7280,10 +7482,11 @@ def create_app():
                     }), 400
 
                 # =================================================
-                # PROCESS SCHOOL IDS — ALL SCHOOLS FIX
+                # PROCESS SCHOOL IDS
                 # =================================================
 
                 if not isinstance(school_ids, (list, tuple)):
+
                     school_ids = [school_ids]
 
                 school_ids = [
@@ -7300,20 +7503,13 @@ def create_app():
                     )
                 )
 
-                if all_schools_selected:
-
-                    # Retrieve ALL schools directly from database
-                    school_ids = [
-                        school.id
-                        for school in School.query.all()
-                    ]
-
-                else:
+                if not all_schools_selected:
 
                     try:
 
                         school_ids = list(dict.fromkeys(
-                            int(sid) for sid in school_ids
+                            int(sid)
+                            for sid in school_ids
                         ))
 
                     except (ValueError, TypeError):
@@ -7322,7 +7518,115 @@ def create_app():
                             "error": "Invalid school IDs"
                         }), 400
 
-                # Validate schools
+                # =================================================
+                # PREPARE PRODUCT SIZES BEFORE DATABASE WRITES
+                # =================================================
+
+                size_records = []
+
+                for i, s_name in enumerate(size_names or []):
+
+                    if not s_name:
+                        continue
+
+                    rp = float(
+                        size_real_prices[i] or 0
+                    ) if i < len(size_real_prices) else 0
+
+                    dp = float(
+                        size_discount_prices[i] or 0
+                    ) if i < len(size_discount_prices) else 0
+
+                    size_records.append({
+                        "size": s_name,
+                        "quantity": 0,
+                        "real_price": rp,
+                        "discounted_price": dp
+                    })
+
+                # Default Standard size
+
+                if not size_records:
+
+                    size_records.append({
+                        "size": "Standard",
+                        "quantity": 0,
+                        "real_price": real_price,
+                        "discounted_price": discounted_price
+                    })
+
+                # =================================================
+                # CHECK EXISTING SKU
+                # =================================================
+
+                existing_product = (
+                    db.session.query(Product.id)
+                    .filter(Product.sku == data["sku"])
+                    .first()
+                )
+
+                if existing_product:
+
+                    return jsonify({
+                        "error": "SKU already exists"
+                    }), 400
+
+                # =================================================
+                # VALIDATE SELLERS — SINGLE QUERY
+                # =================================================
+
+                valid_seller_ids = {
+                    row[0]
+                    for row in db.session.query(Seller.id)
+                    .filter(Seller.id.in_(seller_ids))
+                    .all()
+                }
+
+                invalid_seller_ids = (
+                    set(seller_ids) - valid_seller_ids
+                )
+
+                if invalid_seller_ids:
+
+                    return jsonify({
+                        "error": "Invalid seller allocation",
+                        "invalid_seller_ids": sorted(
+                            invalid_seller_ids
+                        )
+                    }), 400
+
+                # =================================================
+                # VALIDATE SCHOOLS — SINGLE QUERY
+                # =================================================
+
+                if all_schools_selected:
+
+                    school_ids = sorted(
+                        row[0]
+                        for row in db.session.query(School.id).all()
+                    )
+
+                else:
+
+                    valid_school_ids = {
+                        row[0]
+                        for row in db.session.query(School.id)
+                        .filter(School.id.in_(school_ids))
+                        .all()
+                    }
+
+                    invalid_school_ids = (
+                        set(school_ids) - valid_school_ids
+                    )
+
+                    if invalid_school_ids:
+
+                        return jsonify({
+                            "error": "Invalid school allocation",
+                            "invalid_school_ids": sorted(
+                                invalid_school_ids
+                            )
+                        }), 400
 
                 if not school_ids:
 
@@ -7330,28 +7634,27 @@ def create_app():
                         "error": "No schools available for allocation"
                     }), 400
 
-                valid_school_ids = {
-                    school.id
-                    for school in School.query.filter(
-                        School.id.in_(school_ids)
-                    ).all()
-                }
+                # =================================================
+                # UPLOAD IMAGES BEFORE DATABASE WRITES
+                # =================================================
 
-                invalid_school_ids = (
-                    set(school_ids) - valid_school_ids
-                )
+                uploaded_images = []
 
-                if invalid_school_ids:
+                for file in files:
 
-                    return jsonify({
-                        "error": "Invalid school allocation",
-                        "invalid_school_ids": sorted(invalid_school_ids)
-                    }), 400
+                    if not file or not file.filename:
+                        continue
 
-                print("ALL SCHOOLS SELECTED:", all_schools_selected)
-                print("FINAL SELLER IDS:", seller_ids)
-                print("FINAL SCHOOL IDS:", school_ids)
-                print("TOTAL SCHOOLS:", len(school_ids))
+                    upload_result = cloudinary.uploader.upload(
+                        file,
+                        folder="products"
+                    )
+
+                    image_url = upload_result.get("secure_url")
+
+                    if image_url:
+
+                        uploaded_images.append(image_url)
 
                 # =================================================
                 # CREATE PRODUCT
@@ -7369,193 +7672,119 @@ def create_app():
                 db.session.add(product)
                 db.session.flush()
 
+                product_id = product.id
+
                 # =================================================
-                # IMAGE UPLOAD
+                # CREATE PRODUCT IMAGES
                 # =================================================
 
-                for file in files:
-
-                    if not file or file.filename == "":
-                        continue
-
-                    print("PROCESSING FILE:", file.filename)
-
-                    upload_result = cloudinary.uploader.upload(
-                        file,
-                        folder="products"
+                image_records = [
+                    ProductImage(
+                        product_id=product_id,
+                        image_url=image_url,
+                        display_order=index
                     )
-
-                    image_url = upload_result.get("secure_url")
-
-                    print("UPLOADED URL:", image_url)
-
-                    if not image_url:
-                        continue
-
-                    db.session.add(
-                        ProductImage(
-                            product_id=product.id,
-                            image_url=image_url
-                        )
+                    for index, image_url in enumerate(
+                        uploaded_images
                     )
+                ]
+
+                if image_records:
+
+                    db.session.add_all(image_records)
 
                 # =================================================
                 # CREATE PRODUCT SIZES
                 # =================================================
 
-                sizes = []
+                sizes = [
+                    ProductSize(
+                        product_id=product_id,
+                        **record
+                    )
+                    for record in size_records
+                ]
 
-                if size_names:
+                db.session.add_all(sizes)
 
-                    for i, s_name in enumerate(size_names):
+                # Generate all size IDs together
 
-                        if not s_name:
-                            continue
+                db.session.flush()
 
-                        rp = float(
-                            size_real_prices[i] or 0
-                        ) if i < len(size_real_prices) else 0
+                size_ids = [
+                    size.id
+                    for size in sizes
+                ]
 
-                        dp = float(
-                            size_discount_prices[i] or 0
-                        ) if i < len(size_discount_prices) else 0
+                # =================================================
+                # CREATE SCHOOL INVENTORY — BULK INSERT
+                # =================================================
 
-                        size = ProductSize(
-                            product_id=product.id,
-                            size=s_name,
-                            quantity=0,
-                            real_price=rp,
-                            discounted_price=dp
-                        )
+                school_inventory_records = [
+                    {
+                        "school_id": school_id,
+                        "product_id": product_id,
+                        "size_id": size_id,
+                        "category": cat,
+                        "quantity": 0,
+                        "low_stock_threshold": 10
+                    }
+                    for school_id in school_ids
+                    for size_id in size_ids
+                    for cat in categories
+                ]
 
-                        db.session.add(size)
-                        db.session.flush()
+                if school_inventory_records:
 
-                        sizes.append(size)
-
-                # Create standard size if no valid sizes exist
-
-                if not sizes:
-
-                    size = ProductSize(
-                        product_id=product.id,
-                        size="Standard",
-                        quantity=0,
-                        real_price=real_price,
-                        discounted_price=discounted_price
+                    db.session.bulk_insert_mappings(
+                        SchoolInventory,
+                        school_inventory_records
                     )
 
-                    db.session.add(size)
-                    db.session.flush()
-
-                    sizes.append(size)
-
                 # =================================================
-                # CREATE SCHOOL INVENTORY — ALL SCHOOLS
+                # CREATE SELLER INVENTORY — BULK INSERT
                 # =================================================
 
-                school_inventory_count = 0
+                seller_inventory_records = [
+                    {
+                        "seller_id": seller_id,
+                        "product_id": product_id,
+                        "size_id": size_id,
+                        "total_allocated": 0,
+                        "sent_stock": 0,
+                        "remaining_stock": 0
+                    }
+                    for seller_id in seller_ids
+                    for size_id in size_ids
+                ]
 
-                for school_id in school_ids:
+                if seller_inventory_records:
 
-                    for size in sizes:
-
-                        for cat in categories:
-
-                            existing = SchoolInventory.query.filter_by(
-                                school_id=school_id,
-                                product_id=product.id,
-                                size_id=size.id,
-                                category=cat
-                            ).first()
-
-                            if not existing:
-
-                                db.session.add(
-                                    SchoolInventory(
-                                        school_id=school_id,
-                                        product_id=product.id,
-                                        size_id=size.id,
-                                        category=cat,
-                                        quantity=0,
-                                        low_stock_threshold=10
-                                    )
-                                )
-
-                                school_inventory_count += 1
-
-                            else:
-
-                                if existing.quantity is None:
-                                    existing.quantity = 0
-
-                db.session.flush()
-
-                print(
-                    "SCHOOL INVENTORY CREATED:",
-                    school_inventory_count
-                )
+                    db.session.bulk_insert_mappings(
+                        SellerInventory,
+                        seller_inventory_records
+                    )
 
                 # =================================================
-                # CREATE SELLER INVENTORY
+                # SELLER + SCHOOL + PRODUCT — BULK MAPPING
                 # =================================================
 
-                for seller_id in seller_ids:
+                mapping_records = [
+                    {
+                        "seller_id": seller_id,
+                        "product_id": product_id,
+                        "school_id": school_id
+                    }
+                    for seller_id in seller_ids
+                    for school_id in school_ids
+                ]
 
-                    for size in sizes:
+                if mapping_records:
 
-                        existing = SellerInventory.query.filter_by(
-                            seller_id=seller_id,
-                            product_id=product.id,
-                            size_id=size.id
-                        ).first()
-
-                        if not existing:
-
-                            db.session.add(
-                                SellerInventory(
-                                    seller_id=seller_id,
-                                    product_id=product.id,
-                                    size_id=size.id,
-                                    total_allocated=0,
-                                    sent_stock=0,
-                                    remaining_stock=0
-                                )
-                            )
-
-                db.session.flush()
-
-                # =================================================
-                # MAP SELLER + SCHOOL + PRODUCT
-                # =================================================
-
-                mapping_count = 0
-
-                for seller_id in seller_ids:
-
-                    for school_id in school_ids:
-
-                        existing = SellerSchoolProduct.query.filter_by(
-                            seller_id=seller_id,
-                            product_id=product.id,
-                            school_id=school_id
-                        ).first()
-
-                        if not existing:
-
-                            db.session.add(
-                                SellerSchoolProduct(
-                                    seller_id=seller_id,
-                                    product_id=product.id,
-                                    school_id=school_id
-                                )
-                            )
-
-                            mapping_count += 1
-
-                db.session.flush()
-
-                print("TOTAL MAPPINGS CREATED:", mapping_count)
+                    db.session.bulk_insert_mappings(
+                        SellerSchoolProduct,
+                        mapping_records
+                    )
 
                 # =================================================
                 # FINAL COMMIT
@@ -7563,138 +7792,276 @@ def create_app():
 
                 db.session.commit()
 
+                app.logger.info(
+                    "PRODUCT CREATED | "
+                    "Product: %s | "
+                    "Schools: %s | "
+                    "Sellers: %s | "
+                    "Sizes: %s | "
+                    "School Inventory: %s | "
+                    "Seller Inventory: %s | "
+                    "Mappings: %s",
+                    product_id,
+                    len(school_ids),
+                    len(seller_ids),
+                    len(size_ids),
+                    len(school_inventory_records),
+                    len(seller_inventory_records),
+                    len(mapping_records)
+                )
+
                 return jsonify({
                     "success": True,
                     "message": "Product created successfully",
-                    "product_id": product.id,
+                    "product_id": product_id,
                     "allocated_school_ids": school_ids,
                     "total_schools": len(school_ids),
                     "total_sellers": len(seller_ids),
                     "all_schools_selected": all_schools_selected
                 }), 201
 
-            except Exception as e:
+            except (ValueError, TypeError):
 
                 db.session.rollback()
 
-                print("PRODUCT CREATION ERROR:", str(e))
+                return jsonify({
+                    "success": False,
+                    "error": "Invalid product data"
+                }), 400
+
+            except Exception:
+
+                db.session.rollback()
+
+                app.logger.exception(
+                    "PRODUCT CREATION ERROR"
+                )
 
                 return jsonify({
                     "success": False,
-                    "error": "Failed to create product",
-                    "details": str(e)
+                    "error": "Failed to create product"
                 }), 500
 
         # =========================================================
-        # GET PRODUCTS
+        # GET — LOAD PRODUCTS
         # =========================================================
 
-        products = Product.query.filter_by(
-            is_deleted=False
-        ).all()
+        try:
 
-        response = []
+            # =====================================================
+            # FETCH ONLY REQUIRED PRODUCT COLUMNS
+            # =====================================================
 
-        # Get all registered school IDs
-
-        all_school_ids = {
-            school.id for school in School.query.all()
-        }
-
-        for p in products:
-
-            if getattr(p, "is_deleted", False):
-                continue
-
-            images = ProductImage.query.filter_by(
-                product_id=p.id
-            ).all()
-
-            sizes = ProductSize.query.filter_by(
-                product_id=p.id
-            ).all()
-
-            mappings = SellerSchoolProduct.query.filter_by(
-                product_id=p.id
-            ).all()
-
-            seller_ids = sorted({
-                m.seller_id for m in mappings
-            })
-
-            school_ids = sorted({
-                m.school_id for m in mappings
-            })
-
-            # Check if product is allocated to every school
-
-            all_schools_allocated = (
-                bool(all_school_ids)
-                and all_school_ids.issubset(set(school_ids))
+            products = (
+                db.session.query(
+                    Product.id,
+                    Product.name,
+                    Product.sku,
+                    Product.category,
+                    Product.description,
+                    Product.real_price,
+                    Product.unit_price
+                )
+                .filter(Product.is_deleted.is_(False))
+                .all()
             )
 
-            # ================= IMAGE LIST =================
+            if not products:
 
-            images_list = [
-                {
-                    "image_url": img.image_url
-                }
-                for img in images
-                if img.image_url
-                and img.image_url.startswith("http")
+                return jsonify([]), 200
+
+            product_ids = [
+                product.id
+                for product in products
             ]
 
-            # ================= PRODUCT RESPONSE =================
+            # =====================================================
+            # FETCH PRODUCT IMAGES — SINGLE QUERY
+            # =====================================================
 
-            response.append({
+            all_images = (
+                db.session.query(
+                    ProductImage.product_id,
+                    ProductImage.image_url
+                )
+                .filter(
+                    ProductImage.product_id.in_(product_ids)
+                )
+                .order_by(
+                    ProductImage.display_order.asc(),
+                    ProductImage.id.asc()
+                )
+                .all()
+            )
 
-                "id": p.id,
-                "name": p.name,
-                "sku": p.sku,
-                "category": p.category,
-                "description": p.description,
+            images_map = {}
 
-                "real_price": p.real_price,
+            for image in all_images:
 
-                "unit_price": float(p.unit_price or 0),
+                if (
+                    image.image_url
+                    and image.image_url.startswith("http")
+                ):
 
-                "discounted_price": float(p.unit_price or 0),
+                    images_map.setdefault(
+                        image.product_id, []
+                    ).append({
+                        "image_url": image.image_url
+                    })
 
-                "sizes": [
+            # =====================================================
+            # FETCH PRODUCT SIZES — SINGLE QUERY
+            # =====================================================
 
-                    {
-                        "id": s.id,
-                        "size": s.size,
-                        "quantity": s.quantity,
-                        "real_price": s.real_price,
-                        "discounted_price": s.discounted_price
-                    }
+            all_sizes = (
+                db.session.query(
+                    ProductSize.id,
+                    ProductSize.product_id,
+                    ProductSize.size,
+                    ProductSize.quantity,
+                    ProductSize.real_price,
+                    ProductSize.discounted_price
+                )
+                .filter(
+                    ProductSize.product_id.in_(product_ids)
+                )
+                .all()
+            )
 
-                    for s in sizes
-                ],
+            sizes_map = {}
 
-                "images": images_list,
+            for size in all_sizes:
 
-                "allocations": [
-                    {"seller_id": sid}
-                    for sid in seller_ids
-                ],
+                sizes_map.setdefault(
+                    size.product_id, []
+                ).append({
+                    "id": size.id,
+                    "size": size.size,
+                    "quantity": size.quantity,
+                    "real_price": size.real_price,
+                    "discounted_price": size.discounted_price
+                })
 
-                "schools": [
-                    {"school_id": sid}
-                    for sid in school_ids
-                ],
+            # =====================================================
+            # FETCH SELLER AND SCHOOL MAPPINGS — SINGLE QUERY
+            # =====================================================
 
-                "all_schools_allocated": all_schools_allocated,
+            all_mappings = (
+                db.session.query(
+                    SellerSchoolProduct.product_id,
+                    SellerSchoolProduct.seller_id,
+                    SellerSchoolProduct.school_id
+                )
+                .filter(
+                    SellerSchoolProduct.product_id.in_(product_ids)
+                )
+                .all()
+            )
 
-                "total_allocated_schools": len(school_ids)
+            seller_map = {}
+            school_map = {}
 
-            })
+            for product_id, seller_id, school_id in all_mappings:
 
-        return jsonify(response), 200
+                seller_map.setdefault(
+                    product_id, set()
+                ).add(seller_id)
 
-    
-    
+                school_map.setdefault(
+                    product_id, set()
+                ).add(school_id)
+
+            # =====================================================
+            # FETCH ALL SCHOOL IDS — SINGLE QUERY
+            # =====================================================
+
+            all_school_ids = {
+                row[0]
+                for row in db.session.query(School.id).all()
+            }
+
+            # =====================================================
+            # BUILD RESPONSE — NO DATABASE QUERIES INSIDE LOOP
+            # =====================================================
+
+            response = []
+
+            for p in products:
+
+                seller_ids = seller_map.get(
+                    p.id, set()
+                )
+
+                school_ids = school_map.get(
+                    p.id, set()
+                )
+
+                all_schools_allocated = (
+                    bool(all_school_ids)
+                    and all_school_ids.issubset(school_ids)
+                )
+
+                unit_price = float(
+                    p.unit_price or 0
+                )
+
+                response.append({
+
+                    "id": p.id,
+
+                    "name": p.name,
+
+                    "sku": p.sku,
+
+                    "category": p.category,
+
+                    "description": p.description,
+
+                    "real_price": p.real_price,
+
+                    "unit_price": unit_price,
+
+                    "discounted_price": unit_price,
+
+                    "sizes": sizes_map.get(
+                        p.id, []
+                    ),
+
+                    "images": images_map.get(
+                        p.id, []
+                    ),
+
+                    "allocations": [
+                        {"seller_id": sid}
+                        for sid in sorted(seller_ids)
+                    ],
+
+                    "schools": [
+                        {"school_id": sid}
+                        for sid in sorted(school_ids)
+                    ],
+
+                    "all_schools_allocated": all_schools_allocated,
+
+                    "total_allocated_schools": len(school_ids)
+
+                })
+
+            return jsonify(response), 200
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "GET PRODUCTS ERROR"
+            )
+
+            return jsonify({
+                "success": False,
+                "error": "Failed to load products"
+            }), 500
+
     @app.route("/api/seller/dashboard-stats", methods=["GET"])
     @jwt_required()
     @role_required(UserRole.SELLER)
@@ -8067,45 +8434,6 @@ def create_app():
                 return jsonify({
                     "error": "At least one seller required"
                 }), 400
-
-            # =====================================================
-            # PROCESS SCHOOL IDS — ALL SCHOOLS FIX
-            # =====================================================
-
-            raw_school_ids = [
-                str(sid).strip()
-                for sid in raw_school_ids
-                if sid is not None and str(sid).strip()
-            ]
-
-            all_schools_selected = any(
-                sid.upper() == "ALL"
-                for sid in raw_school_ids
-            )
-
-            if all_schools_selected:
-
-                # Retrieve all schools directly from database
-
-                school_ids = [
-                    school.id
-                    for school in School.query.all()
-                ]
-
-            elif raw_school_ids:
-
-                # Individual school selection
-
-                school_ids = list(dict.fromkeys(
-                    int(sid)
-                    for sid in raw_school_ids
-                ))
-
-            else:
-
-                # Preserve existing schools when no IDs are sent
-
-                school_ids = existing_school_ids
 
             # =====================================================
             # PROCESS SCHOOL IDS — OPTIMIZED
@@ -9083,49 +9411,124 @@ def create_app():
 
             user = get_current_user()
 
+            # =====================================================
+            # FETCH ONLY REQUIRED INVENTORY COLUMNS
+            # =====================================================
+
             inventory_rows = (
                 db.session.query(
-                    SellerInventory,
-                    Product,
-                    ProductSize
+                    SellerInventory.product_id,
+                    SellerInventory.size_id,
+                    SellerInventory.total_allocated,
+                    SellerInventory.sent_stock,
+                    SellerInventory.remaining_stock,
+                    Product.name.label("product_name"),
+                    ProductSize.size.label("size")
                 )
-                .join(Product, Product.id == SellerInventory.product_id)
-                .join(ProductSize, ProductSize.id == SellerInventory.size_id)
-                .filter(SellerInventory.seller_id == user.seller_id)
+                .join(
+                    Product,
+                    Product.id == SellerInventory.product_id
+                )
+                .join(
+                    ProductSize,
+                    ProductSize.id == SellerInventory.size_id
+                )
+                .filter(
+                    SellerInventory.seller_id == user.seller_id
+                )
                 .all()
             )
 
-            result = []
+            # Return immediately if inventory is empty
 
-            for inv, product, size in inventory_rows:
+            if not inventory_rows:
 
-                # get first product image
-                image = ProductImage.query.filter_by(
-                    product_id=product.id
-                ).first()
+                return jsonify([]), 200
 
-                image_url = image.image_url if image else None
+            # =====================================================
+            # GET UNIQUE PRODUCT IDS
+            # =====================================================
 
-                result.append({
-                    "product_id": product.id,
-                    "product_name": product.name,
-                    "size_id": size.id,
-                    "size": size.size,
-                    "total_allocated": inv.total_allocated,
-                    "sent_stock": inv.sent_stock,
-                    "remaining_stock": inv.remaining_stock,
-                    "image_url": image_url
-                })
+            product_ids = {
+                row.product_id
+                for row in inventory_rows
+            }
+
+            # =====================================================
+            # FETCH PRODUCT IMAGES — SINGLE QUERY
+            # =====================================================
+
+            images = (
+                db.session.query(
+                    ProductImage.product_id,
+                    ProductImage.image_url
+                )
+                .filter(
+                    ProductImage.product_id.in_(product_ids)
+                )
+                .order_by(
+                    ProductImage.product_id.asc(),
+                    ProductImage.display_order.asc(),
+                    ProductImage.id.asc()
+                )
+                .all()
+            )
+
+            # =====================================================
+            # BUILD FIRST IMAGE LOOKUP
+            # =====================================================
+
+            image_map = {}
+
+            for image in images:
+
+                if image.product_id not in image_map:
+
+                    image_map[image.product_id] = image.image_url
+
+            # =====================================================
+            # BUILD RESPONSE — NO DATABASE QUERIES INSIDE LOOP
+            # =====================================================
+
+            result = [
+                {
+                    "product_id": row.product_id,
+
+                    "product_name": row.product_name,
+
+                    "size_id": row.size_id,
+
+                    "size": row.size,
+
+                    "total_allocated": row.total_allocated,
+
+                    "sent_stock": row.sent_stock,
+
+                    "remaining_stock": row.remaining_stock,
+
+                    "image_url": image_map.get(
+                        row.product_id
+                    )
+                }
+                for row in inventory_rows
+            ]
+
+            # =====================================================
+            # FINAL RESPONSE
+            # =====================================================
 
             return jsonify(result), 200
 
-        except Exception as e:
+        except Exception:
 
-            print("Seller inventory error:", str(e))
+            db.session.rollback()
+
+            app.logger.exception(
+                "SELLER INVENTORY ERROR"
+            )
 
             return jsonify({
-                "error": "Failed to load inventory",
-                "details": str(e)
+                "error": "Failed to load inventory"
             }), 500
             
     @app.route("/api/seller/products", methods=["GET"])
