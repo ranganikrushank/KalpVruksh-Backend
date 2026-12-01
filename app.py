@@ -6789,208 +6789,427 @@ def create_app():
 
         from sqlalchemy import func
 
-        # ============================================================
-        # CREATE SCHOOL (POST)
-        # ============================================================
-        if request.method == 'POST':
+        try:
 
-            data = request.get_json()
+            # ============================================================
+            # CREATE SCHOOL (POST)
+            # ============================================================
 
-            required = [
-                'name',
-                'contact_email',
-                'username',
-                'password'
+            if request.method == 'POST':
+
+                data = request.get_json()
+
+                required = [
+                    'name',
+                    'contact_email',
+                    'username',
+                    'password'
+                ]
+
+                if not data or not all(k in data for k in required):
+                    return error_response("Missing required fields")
+
+                username = data['username']
+                email = data['contact_email']
+
+                # Username uniqueness
+                if User.query.filter_by(username=username).first():
+                    return error_response("Username already exists")
+
+                # Email uniqueness
+                if User.query.filter_by(email=email).first():
+                    return error_response("Email already exists")
+
+                # Create School
+                school = School(
+                    name=data['name'],
+                    address=data.get('address'),
+                    contact_person=data.get('contact_person'),
+                    contact_phone=data.get('contact_phone'),
+                    contact_email=email,
+                    commission_percentage=data.get(
+                        'commission_percentage', 0
+                    ),
+                    coin_balance=0
+                )
+
+                db.session.add(school)
+                db.session.flush()
+
+                # Create School User
+                school_user = User(
+                    full_name=data.get('contact_person') or "School Admin",
+                    phone_number=data.get('contact_phone') or "0000000000",
+                    username=username,
+                    email=email,
+                    role=UserRole.SCHOOL,
+                    school_id=school.id
+                )
+
+                school_user.set_password(data['password'])
+
+                db.session.add(school_user)
+
+                # Store response values before commit
+                school_id = school.id
+
+                db.session.commit()
+
+                return success_response(
+                    message="School created successfully",
+                    data={
+                        "id": school_id,
+                        "username": username
+                    },
+                    status=201
+                )
+
+            # ============================================================
+            # UPDATE SCHOOL (PUT)
+            # ============================================================
+
+            if request.method == 'PUT':
+
+                data = request.get_json()
+
+                if not data:
+                    return error_response("Missing required fields")
+
+                school_id = data.get("id")
+
+                if not school_id:
+                    return error_response("School ID required")
+
+                school = db.session.get(School, school_id)
+
+                if not school:
+                    return error_response("School not found", 404)
+
+                # Fetch associated school user
+                school_user = User.query.filter_by(
+                    school_id=school.id,
+                    role=UserRole.SCHOOL
+                ).first()
+
+                # Validate username before updating
+                if school_user and data.get("username"):
+
+                    if data["username"] != school_user.username:
+
+                        existing = db.session.query(
+                            User.id
+                        ).filter(
+                            User.username == data["username"],
+                            User.id != school_user.id
+                        ).first()
+
+                        if existing:
+                            return error_response(
+                                "Username already exists"
+                            )
+
+                # Update school information
+                school.name = data.get(
+                    "name", school.name
+                )
+
+                school.address = data.get(
+                    "address", school.address
+                )
+
+                school.contact_person = data.get(
+                    "contact_person", school.contact_person
+                )
+
+                school.contact_phone = data.get(
+                    "contact_phone", school.contact_phone
+                )
+
+                school.contact_email = data.get(
+                    "contact_email", school.contact_email
+                )
+
+                school.commission_percentage = data.get(
+                    "commission_percentage",
+                    school.commission_percentage
+                )
+
+                # Update associated user
+                if school_user:
+
+                    if data.get("username"):
+                        school_user.username = data["username"]
+
+                    if data.get("password"):
+                        school_user.set_password(data["password"])
+
+                    if data.get("contact_person"):
+                        school_user.full_name = data["contact_person"]
+
+                    if data.get("contact_phone"):
+                        school_user.phone_number = data["contact_phone"]
+
+                db.session.commit()
+
+                return success_response(
+                    message="School updated successfully"
+                )
+
+            # ============================================================
+            # DELETE METHOD PROTECTION
+            # ============================================================
+
+            # School deletion is handled by the separate
+            # /api/admin/schools/<int:school_id> endpoint.
+
+            if request.method == 'DELETE':
+
+                return jsonify({
+                    "error": "School ID required in deletion URL"
+                }), 405
+
+            # ============================================================
+            # GET SCHOOLS - PERFORMANCE OPTIMIZED
+            # ============================================================
+
+            page = request.args.get(
+                "page",
+                default=1,
+                type=int
+            )
+
+            per_page = request.args.get(
+                "per_page",
+                default=1000,
+                type=int
+            )
+
+            search = request.args.get(
+                "search", ""
+            ).strip()
+
+            page = max(page, 1)
+            per_page = max(per_page, 1)
+
+            # ============================================================
+            # QUERY 1 & 2: FETCH SCHOOLS WITH PAGINATION
+            # ============================================================
+
+            query = School.query
+
+            if search:
+
+                query = query.filter(
+                    School.name.ilike(f"%{search}%")
+                )
+
+            pagination = query.order_by(
+                School.id.desc()
+            ).paginate(
+                page=page,
+                per_page=per_page,
+                error_out=False
+            )
+
+            schools = pagination.items
+
+            # Return immediately if no schools exist
+            if not schools:
+
+                return success_response(
+                    data={
+                        "schools": [],
+                        "pagination": {
+                            "page": page,
+                            "per_page": per_page,
+                            "total": pagination.total,
+                            "pages": pagination.pages
+                        }
+                    }
+                )
+
+            school_ids = [
+                school.id
+                for school in schools
             ]
 
-            if not data or not all(k in data for k in required):
-                return error_response("Missing required fields")
+            # ============================================================
+            # QUERY 3: BULK STUDENT REVENUE
+            # ============================================================
 
-            username = data['username']
-            email = data['contact_email']
-
-            # Username uniqueness
-            if User.query.filter_by(username=username).first():
-                return error_response("Username already exists")
-
-            # Email uniqueness
-            if User.query.filter_by(email=email).first():
-                return error_response("Email already exists")
-
-            # Create School
-            school = School(
-                name=data['name'],
-                address=data.get('address'),
-                contact_person=data.get('contact_person'),
-                contact_phone=data.get('contact_phone'),
-                contact_email=email,
-                commission_percentage=data.get('commission_percentage', 0),
-                coin_balance=0
+            student_revenue_rows = (
+                db.session.query(
+                    Order.school_id,
+                    func.coalesce(
+                        func.sum(Order.total_amount),
+                        0
+                    ).label("revenue")
+                )
+                .filter(
+                    Order.school_id.in_(school_ids),
+                    Order.payment_status == "PAID"
+                )
+                .group_by(Order.school_id)
+                .all()
             )
 
-            db.session.add(school)
-            db.session.flush()
+            student_revenue_map = {
+                row.school_id: row.revenue
+                for row in student_revenue_rows
+            }
 
-            # Create School User
-            school_user = User(
-                full_name=data.get('contact_person') or "School Admin",
-                phone_number=data.get('contact_phone') or "0000000000",
-                username=username,
-                email=email,
-                role=UserRole.SCHOOL,
-                school_id=school.id
+            # ============================================================
+            # QUERY 4: BULK STAFF REVENUE
+            # ============================================================
+
+            staff_revenue_rows = (
+                db.session.query(
+                    StaffOrder.school_id,
+                    func.coalesce(
+                        func.sum(StaffOrder.total_amount),
+                        0
+                    ).label("revenue")
+                )
+                .filter(
+                    StaffOrder.school_id.in_(school_ids),
+                    StaffOrder.status == "COMPLETED"
+                )
+                .group_by(StaffOrder.school_id)
+                .all()
             )
 
-            school_user.set_password(data['password'])
+            staff_revenue_map = {
+                row.school_id: row.revenue
+                for row in staff_revenue_rows
+            }
 
-            db.session.add(school_user)
-            db.session.commit()
+            # ============================================================
+            # QUERY 5: BULK LOW STOCK COUNTS
+            # ============================================================
+
+            low_stock_rows = (
+                db.session.query(
+                    SchoolInventory.school_id,
+                    func.count(
+                        SchoolInventory.id
+                    ).label("low_stock_count")
+                )
+                .filter(
+                    SchoolInventory.school_id.in_(school_ids),
+                    SchoolInventory.quantity <= 10
+                )
+                .group_by(
+                    SchoolInventory.school_id
+                )
+                .all()
+            )
+
+            low_stock_map = {
+                row.school_id: row.low_stock_count
+                for row in low_stock_rows
+            }
+
+            # ============================================================
+            # QUERY 6: BULK SCHOOL USERNAMES
+            # ============================================================
+
+            school_user_rows = (
+                db.session.query(
+                    User.school_id,
+                    User.username
+                )
+                .filter(
+                    User.school_id.in_(school_ids),
+                    User.role == UserRole.SCHOOL
+                )
+                .order_by(User.id.asc())
+                .all()
+            )
+
+            school_user_map = {}
+
+            for row in school_user_rows:
+
+                if row.school_id not in school_user_map:
+
+                    school_user_map[row.school_id] = row.username
+
+            # ============================================================
+            # BUILD FINAL RESPONSE
+            # NO DATABASE QUERIES INSIDE THIS LOOP
+            # ============================================================
+
+            result = []
+
+            for s in schools:
+
+                student_revenue = student_revenue_map.get(
+                    s.id, 0
+                )
+
+                staff_revenue = staff_revenue_map.get(
+                    s.id, 0
+                )
+
+                total_revenue = (
+                    student_revenue + staff_revenue
+                )
+
+                low_stock_count = low_stock_map.get(
+                    s.id, 0
+                )
+
+                username = school_user_map.get(
+                    s.id
+                )
+
+                result.append({
+                    "id": s.id,
+                    "name": s.name,
+                    "address": s.address,
+                    "contact_person": s.contact_person,
+                    "contact_phone": s.contact_phone,
+                    "contact_email": s.contact_email,
+                    "commission_percentage": s.commission_percentage,
+                    "coin_balance": s.coin_balance,
+                    "total_revenue": round(total_revenue, 2),
+                    "low_stock_items": low_stock_count,
+                    "user": {
+                        "username": username
+                    }
+                })
+
+            # ============================================================
+            # FINAL RESPONSE
+            # ============================================================
 
             return success_response(
-                message="School created successfully",
                 data={
-                    "id": school.id,
-                    "username": school_user.username
-                },
-                status=201
-            )
-
-        # ============================================================
-        # UPDATE SCHOOL (PUT)
-        # ============================================================
-        if request.method == 'PUT':
-
-            data = request.get_json()
-            school_id = data.get("id")
-
-            if not school_id:
-                return error_response("School ID required")
-
-            school = School.query.get(school_id)
-            if not school:
-                return error_response("School not found", 404)
-
-            school.name = data.get("name", school.name)
-            school.address = data.get("address", school.address)
-            school.contact_person = data.get("contact_person", school.contact_person)
-            school.contact_phone = data.get("contact_phone", school.contact_phone)
-            school.contact_email = data.get("contact_email", school.contact_email)
-            school.commission_percentage = data.get(
-                "commission_percentage",
-                school.commission_percentage
-            )
-
-            school_user = User.query.filter_by(
-                school_id=school.id,
-                role=UserRole.SCHOOL
-            ).first()
-
-            if school_user:
-
-                if data.get("username"):
-
-                    existing = User.query.filter_by(
-                        username=data["username"]
-                    ).first()
-
-                    if existing and existing.id != school_user.id:
-                        return error_response("Username already exists")
-
-                    school_user.username = data["username"]
-
-                if data.get("password"):
-                    school_user.set_password(data["password"])
-
-                # update name/phone if changed
-                if data.get("contact_person"):
-                    school_user.full_name = data["contact_person"]
-
-                if data.get("contact_phone"):
-                    school_user.phone_number = data["contact_phone"]
-
-            db.session.commit()
-
-            return success_response(message="School updated successfully")
-
-        # ============================================================
-        # GET SCHOOLS
-        # ============================================================
-
-        page = int(request.args.get("page", 1))
-        per_page = int(request.args.get("per_page", 1000))
-        search = request.args.get("search", "").strip()
-
-        query = School.query
-
-        if search:
-            query = query.filter(
-                School.name.ilike(f"%{search}%")
-            )
-
-        pagination = query.order_by(School.id.desc()).paginate(
-            page=page,
-            per_page=per_page,
-            error_out=False
-        )
-
-        schools = pagination.items
-        result = []
-
-        for s in schools:
-
-            student_revenue = db.session.query(
-                func.coalesce(func.sum(Order.total_amount), 0)
-            ).filter(
-                Order.school_id == s.id,
-                Order.payment_status == 'PAID'
-            ).scalar()
-
-            staff_revenue = db.session.query(
-                func.coalesce(func.sum(StaffOrder.total_amount), 0)
-            ).filter(
-                StaffOrder.school_id == s.id,
-                StaffOrder.status == 'COMPLETED'
-            ).scalar()
-
-            total_revenue = student_revenue + staff_revenue
-
-            low_stock_count = SchoolInventory.query.filter(
-                SchoolInventory.school_id == s.id,
-                SchoolInventory.quantity <= 10
-            ).count()
-
-            school_user = User.query.filter_by(
-                school_id=s.id,
-                role=UserRole.SCHOOL
-            ).first()
-
-            result.append({
-                "id": s.id,
-                "name": s.name,
-                "address": s.address,
-                "contact_person": s.contact_person,
-                "contact_phone": s.contact_phone,
-                "contact_email": s.contact_email,
-                "commission_percentage": s.commission_percentage,
-                "coin_balance": s.coin_balance,
-                "total_revenue": round(total_revenue, 2),
-                "low_stock_items": low_stock_count,
-                "user": {
-                    "username": school_user.username if school_user else None
+                    "schools": result,
+                    "pagination": {
+                        "page": page,
+                        "per_page": per_page,
+                        "total": pagination.total,
+                        "pages": pagination.pages
+                    }
                 }
-            })
+            )
 
-        return success_response(
-            data={
-                "schools": result,
-                "pagination": {
-                    "page": page,
-                    "per_page": per_page,
-                    "total": pagination.total,
-                    "pages": pagination.pages
-                }
-            }
-        )
+        # ============================================================
+        # ERROR HANDLING
+        # ============================================================
+
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "Schools API failed"
+            )
+
+            return jsonify({
+                "error": "Failed to process school request"
+            }), 500
         
     @app.route("/api/admin/schools/<int:school_id>", methods=["DELETE"])
     @jwt_required()
