@@ -945,13 +945,10 @@ class ProductImage(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
-    __table_args__ = (
-        db.Index(
-            "ix_product_images_product_display",
-            "product_id",
-            "display_order",
-            "id"
-        ),
+    product_id = db.Column(
+        db.Integer,
+        db.ForeignKey("products.id"),
+        nullable=False
     )
 
     school_id = db.Column(
@@ -964,11 +961,23 @@ class ProductImage(db.Model):
 
     display_order = db.Column(db.Integer, default=1)
 
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow
+    )
 
     product = db.relationship(
         "Product",
         back_populates="images"
+    )
+
+    __table_args__ = (
+        db.Index(
+            "ix_product_images_product_display",
+            "product_id",
+            "display_order",
+            "id"
+        ),
     )
     
 class SellerSchoolProduct(db.Model):
