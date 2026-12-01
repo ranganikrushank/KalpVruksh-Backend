@@ -51,8 +51,19 @@ class User(db.Model):
 
     is_active = db.Column(db.Boolean, default=True)
 
-    school_id = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=True)
-    seller_id = db.Column(db.Integer, db.ForeignKey("sellers.id"), nullable=True)
+    school_id = db.Column(
+        db.Integer,
+        db.ForeignKey("schools.id"),
+        nullable=True,
+        index=True
+    )
+
+    seller_id = db.Column(
+        db.Integer,
+        db.ForeignKey("sellers.id"),
+        nullable=True,
+        index=True
+    )
 
     expo_push_token = db.Column(db.String(255), nullable=True)
 
@@ -380,7 +391,16 @@ class SellerInventory(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     __table_args__ = (
-        db.UniqueConstraint("seller_id", "product_id", "size_id"),
+        db.UniqueConstraint(
+            "seller_id",
+            "product_id",
+            "size_id"
+        ),
+
+        db.Index(
+            "ix_seller_inventory_product",
+            "product_id"
+        ),
     )
 
 class SchoolInventory(db.Model):
@@ -485,6 +505,11 @@ class SchoolInventory(db.Model):
             "category",
             name="unique_school_product_size_category"
         ),
+
+        db.Index(
+            "ix_school_inventory_product",
+            "product_id"
+        ),
     )
 
     # ===================================================
@@ -576,12 +601,22 @@ class Order(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
-    student_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    student_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id"),
+        nullable=True,
+        index=True
+    )
 
     # Relationship
     student = db.relationship("User", foreign_keys=[student_id])
 
-    school_id = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False)
+    school_id = db.Column(
+        db.Integer,
+        db.ForeignKey("schools.id"),
+        nullable=False,
+        index=True
+    )
 
     total_amount = db.Column(db.Float, default=0.0)
 
@@ -712,13 +747,15 @@ class OrderItem(db.Model):
     order_id = db.Column(
         db.Integer,
         db.ForeignKey("orders.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     product_id = db.Column(
         db.Integer,
         db.ForeignKey("products.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     size_id = db.Column(
@@ -731,7 +768,8 @@ class OrderItem(db.Model):
     seller_id = db.Column(
         db.Integer,
         db.ForeignKey("sellers.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     size = db.relationship("ProductSize")
@@ -753,7 +791,12 @@ class StaffOrder(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
-    school_id = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False)
+    school_id = db.Column(
+        db.Integer,
+        db.ForeignKey("schools.id"),
+        nullable=False,
+        index=True
+    )
 
     total_amount = db.Column(db.Float, default=0.0)
     status = db.Column(db.String(20), default="pending")
@@ -801,7 +844,8 @@ class StaffOrderItem(db.Model):
     staff_order_id = db.Column(
         db.Integer,
         db.ForeignKey("staff_orders.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     product_id = db.Column(
@@ -837,7 +881,8 @@ class ProductSize(db.Model):
     product_id = db.Column(
         db.Integer,
         db.ForeignKey("products.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     size = db.Column(db.String(50), nullable=False)
@@ -900,10 +945,13 @@ class ProductImage(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
-    product_id = db.Column(
-        db.Integer,
-        db.ForeignKey("products.id"),
-        nullable=False
+    __table_args__ = (
+        db.Index(
+            "ix_product_images_product_display",
+            "product_id",
+            "display_order",
+            "id"
+        ),
     )
 
     school_id = db.Column(
@@ -963,6 +1011,18 @@ class SellerSchoolProduct(db.Model):
             "product_id",
             "school_id",
             name="unique_seller_product_school"
+        ),
+
+        db.Index(
+            "ix_ssp_product_school",
+            "product_id",
+            "school_id"
+        ),
+
+        db.Index(
+            "ix_ssp_school_product",
+            "school_id",
+            "product_id"
         ),
     )
     
