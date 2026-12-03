@@ -5429,6 +5429,7 @@ def create_app():
                 "details": str(e)
             }), 500
             
+    
     @app.route('/api/admin/inventory-ledger', methods=['GET'])
     @jwt_required()
     @role_required(UserRole.SUPER_ADMIN)
@@ -5436,187 +5437,397 @@ def create_app():
 
         try:
 
-            # ================= FILTER PARAMS =================
-            tx_type = request.args.get("type")  # in / out
+            from sqlalchemy import func
+
+            # ==================================================
+            # FILTER PARAMETERS
+            # ==================================================
+
+            tx_type = request.args.get("type")
             seller_id = request.args.get("seller_id")
             school_id = request.args.get("school_id")
             search = request.args.get("search")
 
-            query = InventoryLedger.query
+            NON_INVENTORY = (
+                "ORDER_REFUND",
+                "COMMISSION_REVERSED",
+                "ORDER_PAYMENT",
+                "COMMISSION_EARNED"
+            )
 
-            # ================= APPLY FILTERS =================
+            # ==================================================
+            # FETCH LEDGER WITH REQUIRED RELATED DATA
+            # ==================================================
+
+            query = db.session.query(
+                InventoryLedger.id,
+                InventoryLedger.product_id,
+                InventoryLedger.seller_id,
+                InventoryLedger.school_id,
+                InventoryLedger.size_id,
+                InventoryLedger.category,
+                InventoryLedger.quantity,
+                InventoryLedger.balance_after,
+                InventoryLedger.action,
+                InventoryLedger.created_at,
+
+                Product.name.label("product_name"),
+                Seller.name.label("seller_name"),
+                School.name.label("school_name"),
+                ProductSize.size.label("size_name")
+
+            ).outerjoin(
+                Product,
+                Product.id == InventoryLedger.product_id
+
+            ).outerjoin(
+                Seller,
+                Seller.id == InventoryLedger.seller_id
+
+            ).outerjoin(
+                School,
+                School.id == InventoryLedger.school_id
+
+            ).outerjoin(
+                ProductSize,
+                ProductSize.id == InventoryLedger.size_id
+            )
+
+            # ==================================================
+            # APPLY DATABASE-LEVEL FILTERS
+            # ==================================================
+
             if seller_id:
-                query = query.filter(InventoryLedger.seller_id == seller_id)
+                query = query.filter(
+                    InventoryLedger.seller_id == seller_id
+                )
 
             if school_id:
-                query = query.filter(InventoryLedger.school_id == school_id)
+                query = query.filter(
+                    InventoryLedger.school_id == school_id
+                )
 
-            # ================= SORT =================
-            logs = query.order_by(InventoryLedger.created_at.asc()).all()
+            if tx_type == "in":
+                query = query.filter(
+                    InventoryLedger.quantity > 0
+                )
+
+            elif tx_type == "out":
+                query = query.filter(
+                    InventoryLedger.quantity <= 0
+                )
+
+            # Remove non-inventory transactions
+
+            query = query.filter(
+                ~func.upper(
+                    func.coalesce(InventoryLedger.action, "")
+                ).in_(NON_INVENTORY)
+            )
+
+            # ==================================================
+            # FETCH LEDGER RECORDS
+            # ==================================================
+
+            logs = query.order_by(
+                InventoryLedger.created_at.asc(),
+                InventoryLedger.id.asc()
+            ).all()
+
+            # ==================================================
+            # FETCH PRODUCTS HAVING SIZES
+            # ==================================================
+
+            products_with_sizes = {
+                row[0]
+                for row in db.session.query(
+                    ProductSize.product_id
+                ).distinct().all()
+            }
+
+            # ==================================================
+            # BUILD LEDGER RESPONSE
+            # NO DATABASE QUERIES INSIDE LOOP
+            # ==================================================
 
             result = []
 
             for log in logs:
 
-                product = Product.query.get(log.product_id)
-                seller = Seller.query.get(log.seller_id) if log.seller_id else None
-                school = School.query.get(log.school_id) if log.school_id else None
-                size = ProductSize.query.get(log.size_id) if log.size_id else None
-                
-                has_sizes = ProductSize.query.filter_by(product_id=log.product_id).first() is not None
-                if has_sizes and not log.size_id:
+                if (
+                    log.product_id in products_with_sizes
+                    and not log.size_id
+                ):
                     continue
 
-                product_name = product.name if product else "Product"
-                size_name = size.size if size else None
+                product_name = (
+                    log.product_name
+                    if log.product_name is not None
+                    else "Product"
+                )
 
-                seller_name = seller.name if seller and seller.name else None
-                school_name = school.name if school and school.name else None
+                size_name = log.size_name
 
-                seller_display = seller_name if seller_name else "Seller"
-                school_display = school_name if school_name else "School"
+                seller_name = log.seller_name or None
+                school_name = log.school_name or None
 
-                # ================= FILTER TYPE =================
-                if tx_type == "in" and log.quantity <= 0:
+                seller_display = seller_name or "Seller"
+                school_display = school_name or "School"
+
+                # ==============================================
+                # SEARCH FILTER
+                # ==============================================
+
+                if (
+                    search
+                    and search.lower() not in product_name.lower()
+                ):
                     continue
-                if tx_type == "out" and log.quantity > 0:
-                    continue
 
-                # ================= SEARCH =================
-                if search and search.lower() not in product_name.lower():
-                    continue
-
-                # ======================================================
-                # ✅ CLEAN NON-DUPLICATE CLASSIFICATION (NO OVERLAP)
-                # ======================================================
+                # ==============================================
+                # TRANSACTION CLASSIFICATION
+                # ==============================================
 
                 action = (log.action or "").upper()
-                # ❌ REMOVE NON-INVENTORY ENTRIES COMPLETELY
-                NON_INVENTORY = ["ORDER_REFUND", "COMMISSION_REVERSED", "ORDER_PAYMENT", "COMMISSION_EARNED"]
-
-                if action in NON_INVENTORY:
-                    continue
 
                 transaction_type = "UNKNOWN"
                 desc = "Transaction"
 
-                # ================= SKIP NON-STOCK =================
-                # if action in ["COMMISSION_EARNED", "ORDER_PAYMENT"]:
-                #     continue
+                # SELLER TO SCHOOL
 
-                # ================= SELLER → SCHOOL =================
-                if action == "SCHOOL_RECEIVED" and log.seller_id and log.school_id:
+                if (
+                    action == "SCHOOL_RECEIVED"
+                    and log.seller_id
+                    and log.school_id
+                ):
+
                     transaction_type = "SENT_TO_SCHOOL"
-                    desc = f"Sent to School ({seller_display} → {school_display})"
 
-                # ================= STUDENT PURCHASE =================
+                    desc = (
+                        f"Sent to School "
+                        f"({seller_display} → {school_display})"
+                    )
+
+                # STUDENT PURCHASE
+
                 elif action == "SOLD_TO_STUDENT":
+
                     transaction_type = "STUDENT_PURCHASE"
-                    desc = f"Student Purchase ({school_display})"
 
-                # ================= SELLER ADD =================
+                    desc = (
+                        f"Student Purchase ({school_display})"
+                    )
+
+                # SELLER STOCK ADD
+
                 elif action == "ALLOCATED" and log.seller_id:
+
                     transaction_type = "SELLER_ADD"
+
                     desc = f"Stock Added ({seller_display})"
-                    
-                # ================= STOCK UPDATED =================
+
+                # SELLER STOCK UPDATE
+
                 elif action == "STOCK_UPDATED" and log.seller_id:
+
                     transaction_type = "SELLER_UPDATE"
-                    desc = f"Stock Updated ({seller_display}, {'+' if log.quantity > 0 else ''}{log.quantity})"
 
-                # ================= SCHOOL → SELLER =================
-                elif action in ["ORDER_REFUND", "COMMISSION_REVERSED"] and log.seller_id and log.school_id:
-                    transaction_type = "RETURNED_FROM_SCHOOL"
-                    desc = f"{school_name or 'School'} → {seller_name or 'Seller'}"
+                    sign = "+" if log.quantity > 0 else ""
 
-                # ================= FALLBACK =================
-                    # elif log.quantity > 0:
-                    #     transaction_type = "SELLER_ADD"
-                    #     desc = "Stock Added"
+                    desc = (
+                        f"Stock Updated "
+                        f"({seller_display}, {sign}{log.quantity})"
+                    )
+
+                # NEGATIVE STOCK FALLBACK
 
                 elif log.quantity < 0:
+
                     transaction_type = "STUDENT_PURCHASE"
                     desc = "Student Purchase"
 
+                # POSITIVE STOCK FALLBACK
+
                 elif log.quantity > 0 and log.seller_id:
+
                     transaction_type = "SELLER_ADD"
+
                     desc = f"School Return ({school_display})"
 
-                # ================= DATE =================
+                # ==============================================
+                # FORMAT DATE
+                # ==============================================
+
                 created_at = (
                     log.created_at.strftime("%Y-%m-%d %H:%M")
-                    if log.created_at else None
+                    if log.created_at
+                    else None
                 )
 
-                # ================= RESPONSE =================
+                # ==============================================
+                # CATEGORY
+                # ==============================================
+
+                category = (
+                    getattr(log.category, "value", log.category)
+                    if log.category
+                    else None
+                )
+
+                # ==============================================
+                # ADD RESPONSE RECORD
+                # ==============================================
+
                 result.append({
                     "id": log.id,
                     "product_name": product_name,
                     "size": size_name,
-                    "category": log.category.value if log.category else None,
-
+                    "category": category,
                     "quantity": log.quantity,
                     "balance_after": log.balance_after,
-
                     "transaction_type": transaction_type,
                     "description": desc,
                     "created_at": created_at
                 })
-                
+
             # ==================================================
-            # ✅ AFTER LOOP (THIS IS THE CORRECT PLACE)
+            # STOCK DISTRIBUTION
             # ==================================================
 
             distribution = {}
 
-            # SELLER STOCK
-            seller_inventory = SellerInventory.query.all()
+            # ==================================================
+            # SELLER STOCK - SINGLE AGGREGATE QUERY
+            # ==================================================
+
+            seller_inventory = db.session.query(
+
+                Product.name.label("product_name"),
+
+                ProductSize.size.label("size_name"),
+
+                func.coalesce(
+                    func.sum(SellerInventory.remaining_stock),
+                    0
+                ).label("total_stock")
+
+            ).select_from(
+
+                SellerInventory
+
+            ).outerjoin(
+
+                Product,
+                Product.id == SellerInventory.product_id
+
+            ).outerjoin(
+
+                ProductSize,
+                ProductSize.id == SellerInventory.size_id
+
+            ).group_by(
+
+                Product.name,
+                ProductSize.size
+
+            ).all()
 
             for inv in seller_inventory:
-                product = Product.query.get(inv.product_id)
-                size = ProductSize.query.get(inv.size_id)
 
-                product_name = product.name if product else "Product"
-                size_name = size.size if size else "NA"
+                product_name = (
+                    inv.product_name
+                    if inv.product_name is not None
+                    else "Product"
+                )
+
+                size_name = (
+                    inv.size_name
+                    if inv.size_name is not None
+                    else "NA"
+                )
 
                 key = f"{product_name}__{size_name}"
 
                 if key not in distribution:
+
                     distribution[key] = {
                         "seller_stock": 0,
                         "schools": []
                     }
 
-                distribution[key]["seller_stock"] += inv.remaining_stock
+                distribution[key]["seller_stock"] += (
+                    inv.total_stock or 0
+                )
 
+            # ==================================================
+            # SCHOOL STOCK - SINGLE JOIN QUERY
+            # ==================================================
 
-            # SCHOOL STOCK
-            school_inventory = SchoolInventory.query.all()
+            school_inventory = db.session.query(
+
+                Product.name.label("product_name"),
+
+                ProductSize.size.label("size_name"),
+
+                School.name.label("school_name"),
+
+                SchoolInventory.quantity
+
+            ).select_from(
+
+                SchoolInventory
+
+            ).outerjoin(
+
+                Product,
+                Product.id == SchoolInventory.product_id
+
+            ).outerjoin(
+
+                ProductSize,
+                ProductSize.id == SchoolInventory.size_id
+
+            ).outerjoin(
+
+                School,
+                School.id == SchoolInventory.school_id
+
+            ).all()
 
             for inv in school_inventory:
-                product = Product.query.get(inv.product_id)
-                size = ProductSize.query.get(inv.size_id)
-                school = School.query.get(inv.school_id)
 
-                product_name = product.name if product else "Product"
-                size_name = size.size if size else "NA"
+                product_name = (
+                    inv.product_name
+                    if inv.product_name is not None
+                    else "Product"
+                )
+
+                size_name = (
+                    inv.size_name
+                    if inv.size_name is not None
+                    else "NA"
+                )
 
                 key = f"{product_name}__{size_name}"
 
                 if key not in distribution:
+
                     distribution[key] = {
                         "seller_stock": 0,
                         "schools": []
                     }
 
                 distribution[key]["schools"].append({
-                    "school_name": school.name if school else "Unknown",
+                    "school_name": (
+                        inv.school_name
+                        if inv.school_name is not None
+                        else "Unknown"
+                    ),
                     "quantity": inv.quantity
                 })
 
-
             # ==================================================
-            # ✅ FINAL RETURN (ONLY ONCE)
+            # FINAL RESPONSE
             # ==================================================
 
             return jsonify({
@@ -5624,9 +5835,18 @@ def create_app():
                 "distribution": distribution
             }), 200
 
-        except Exception as e:
-            print("LEDGER ERROR:", str(e))
-            return jsonify({"error": str(e)}), 500
+        except Exception:
+
+            db.session.rollback()
+
+            app.logger.exception(
+                "Failed to load admin inventory ledger"
+            )
+
+            return jsonify({
+                "error": "Failed to load inventory ledger"
+            }), 500
+
             
     @app.route('/api/admin/school-overview', methods=['GET'])
     @jwt_required()
